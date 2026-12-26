@@ -4,6 +4,8 @@ Offline Android battery companion (Mira family, sibling of
 [MiraHz](https://github.com/DRAVI0N/MiraHz)). Native Kotlin, single
 module, no AndroidX, **no internet permission**, no account, no ads.
 
+**No internet connection needed** — MiraVolt works fully offline.
+
 **Download:** [MiraVolt 0.4.7 release](https://github.com/DRAVI0N/MiraVolt/releases/tag/v0.4.7)
 (APK + Kotlin source ZIP + APKTool M smali source ZIP)
 
