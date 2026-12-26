@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MiraVolt</string>
+    <string name="widget_name">MiraVolt Battery</string>
+    <string name="widget_name_wide">MiraVolt Battery Wide</string>
+    <string name="widget_name_health">MiraVolt Health</string>
+</resources>

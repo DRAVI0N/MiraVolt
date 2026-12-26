@@ -1,0 +1,15 @@
+# v0.4.5 article improvements + new features (approved)
+- [x] Health confidence range + sessions
+- [x] Calibration guide + last date + reminder
+- [x] Health trend graph
+- [x] Voltage sag test + resistance score
+- [x] Design capacity source + edit
+- [x] Partial cycles
+- [x] Warning signs + sudden shutdown log
+- [x] Temperature correction
+- [x] Battery age + 80% prediction
+- [x] Self-discharge rate
+- [x] Charge heat per charger
+- [x] 80% limit reminder
+- [x] Passport update
+- [x] Options same, vc17, tests, rebuild, APK+ZIPs round-trip, changelog
