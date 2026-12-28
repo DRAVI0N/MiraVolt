@@ -29,7 +29,7 @@ class V043Test {
         assertTrue(c.collapsed.startsWith("82% • Discharging"))
         assertTrue(c.collapsed.contains("left"))
         assertTrue(c.collapsed.contains("Used 21.7% (1628 mAh) in 7h 0m"))
-        assertTrue(c.lines.any { it == "Used: 21.7% (1628 mAh) in 7h 0m" })
+        assertTrue(c.lines.any { it == "Used: 21.7% (1628 mAh) in 7h 0m since unplug" })
     }
 
     @Test

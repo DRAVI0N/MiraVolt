@@ -110,6 +110,11 @@ object Battery {
         }.start()
     }
 
+    // Synchronized (v0.4.11): counter-delta baselines below are
+    // mutated here and snapshot() runs on both main (live tick)
+    // and IO (monitor) threads; unsynchronized races corrupted
+    // the delta-current estimate.
+    @Synchronized
     fun snapshot(ctx: Context, intent: Intent? = null): Snapshot {
         val sticky = intent ?: ctx.registerReceiver(
             null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)

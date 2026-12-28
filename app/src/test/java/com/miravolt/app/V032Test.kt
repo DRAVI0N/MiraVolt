@@ -50,8 +50,12 @@ class V032Test {
         )
         val p = Logic.periodStats(samples, start, start + 7_200_000, false, 7500)
         assertEquals(900f, p.totalMah!!, 0.1f)
-        assertEquals(750f, p.screenOnMah!!, 0.1f)
-        assertEquals(150f, p.screenOffMah!!, 0.1f)
+        // v0.4.11: drain splits with the same 30m cap as screen-on
+        // time. Segment 1 is a 1h gap after a screen-on sample:
+        // half its 750 mAh is screen-on, half screen-off/unobserved,
+        // plus segment 2's 150 mAh screen-off.
+        assertEquals(375f, p.screenOnMah!!, 0.1f)
+        assertEquals(525f, p.screenOffMah!!, 0.1f)
         // Screen-on gap capped at 30 min.
         assertEquals(1_800_000L, p.screenOnMs)
         assertEquals(7_200_000L - 1_800_000L, p.screenOffMs)
@@ -89,7 +93,7 @@ class V032Test {
         assertTrue(c.collapsed.contains("64%"))
         assertFalse(c.collapsed.contains("est."))
         assertTrue(c.collapsed.contains("Charging"))
-        assertTrue(c.lines[0].startsWith("Charged: +4.5% (339 mAh)"))
+        assertTrue(c.lines[0].startsWith("Charged: 24.5%/h • +4.5% (339 mAh)"))
         assertTrue(c.lines[0].contains("%/h"))
         assertTrue(c.lines.any { it.startsWith("Screen on:") })
         assertTrue(c.lines.any { it.startsWith("Screen off:") })

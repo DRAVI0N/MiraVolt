@@ -276,11 +276,11 @@ class LogicTest {
             sess(4, 50, 3300f),         // 6600
             sess(5, 50, 3200f),         // 6400
             sess(6, 50, 3100f),         // 6200
-            sess(7, 50, 3000f)          // 6000, last5 avg = 6400
+            sess(7, 50, 3000f)          // 6000; weighted median = 6500 (v0.4.9)
         )
         val est = Logic.healthEstimate(sessions)
         assertEquals(6, est.validSessions)
-        assertEquals(6400f, est.estimatedMah!!, 0.1f)
+        assertEquals(6500f, est.estimatedMah!!, 0.1f)
         assertEquals(300, est.totalPercentCharged)
         assertTrue(Logic.trendLine(est.points)!!.first < 0)
         assertEquals(7L, Logic.lastFullChargeMs(

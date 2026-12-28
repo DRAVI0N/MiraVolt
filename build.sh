@@ -41,10 +41,11 @@ sed 's|<manifest |<manifest package="com.miravolt.app" |' \
   app/src/main/AndroidManifest.xml > $OUT/AndroidManifest.xml
 $BT/aapt2 link -o $OUT/resources.apk \
   -I $AJAR \
+  -A app/src/main/assets \
   --manifest $OUT/AndroidManifest.xml \
   --java $OUT/gen \
   --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code 19 --version-name 0.4.7 \
+  --version-code 46 --version-name 0.4.34 \
   $OUT/res/*.flat
 
 echo "== aidl =="
@@ -66,7 +67,7 @@ echo "== d8 =="
 $BT/d8 --min-api 26 --lib $AJAR --output $OUT $OUT/classes.jar $STDLIB \
   $SHIZUKU_DIR/api/classes.jar $SHIZUKU_DIR/provider/classes.jar $SHIZUKU_DIR/aidl/classes.jar
 
-echo "== package + align + sign (testkey v1+v2+v3, v4 off) =="
+echo "== package + align + sign (testkey v2+v3; v1 auto-skipped at minSdk 26, v4 off) =="
 cp $OUT/resources.apk $OUT/unsigned.apk
 (cd $OUT && zip -q unsigned.apk classes.dex)
 $BT/zipalign -f 4 $OUT/unsigned.apk $OUT/aligned.apk
@@ -74,6 +75,6 @@ $BT/apksigner sign \
   --key $TESTKEY_DIR/testkey.pk8 --cert $TESTKEY_DIR/testkey.x509.pem \
   --v1-signing-enabled true --v2-signing-enabled true \
   --v3-signing-enabled true --v4-signing-enabled false \
-  --out $OUT/MiraVolt_v0.4.7_testkey.apk $OUT/aligned.apk
-$BT/apksigner verify --verbose $OUT/MiraVolt_v0.4.7_testkey.apk
-ls -lh $OUT/MiraVolt_v0.4.7_testkey.apk
+  --out $OUT/MiraVolt_0.4.34.apk $OUT/aligned.apk
+$BT/apksigner verify --verbose $OUT/MiraVolt_0.4.34.apk
+ls -lh $OUT/MiraVolt_0.4.34.apk

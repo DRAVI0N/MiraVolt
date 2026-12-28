@@ -526,29 +526,51 @@ class ColorWheelView(ctx: Context, private val pal: Palette) : View(ctx) {
 }
 
 /**
- * Dock glow + sliding indicator overlay (MiraHz exact): NO filled
- * accent pill. Radial-gradient glow, base radius 52dp, rotated -16
- * degrees, scaled 1.45x wide / 0.78x tall, alpha stops centre /
- * 0.55 / edge (Light 0x40/0x1A/0, Dark+AMOLED 0x70/0x2D/0), plus a
- * 28x5dp pill indicator under the selected tab that slides with a
- * jelly stretch, Overshoot 1.4. Drawn in an overlay whose parents
- * have clipChildren=false so the glow spill is never clipped.
+ * Dock glow + top dash overlay, NEW MiraHz reference values
+ * (MainScreen.kt MiraDock, re-read 2026-12-27): NO filled pill
+ * inside the dock. A 26x5dp solid accent dash sits centred over
+ * the selected tab just above the dock top edge, and a soft
+ * tilted elliptical accent glow (alpha 0.34 light / 0.42 dark,
+ * stops 0 / 0.55 x0.45 / 1 transparent, radiusX 74dp, tilt -8
+ * degrees, scaleY 0.58) is centred on the selected icon and
+ * spills OUTSIDE the dock, fading out — no clipPath, no hard cut.
+ *
+ * Geometry: the shell gives this view negative margins
+ * (INSET_X_DP / INSET_Y_DP on every side) around the 88dp dock
+ * container (72dp dock at the bottom + 16dp above it for the
+ * dash), so the spill has real canvas to fade in. Parents keep
+ * clipChildren=false / clipToPadding=false. Dash y=6dp and glow
+ * centre y=46dp are in 88dp-container coordinates, exactly like
+ * the reference. Dash + glow slide together (centreX animated
+ * by the shell); the dash keeps its fixed 26x5dp size.
  */
 class DockGlowView(
     ctx: Context,
     private val pal: Palette,
     private val tabCount: Int
 ) : View(ctx) {
-    /** Animated centre x in px; set by the shell after layout. */
+    companion object {
+        /** Extra canvas around the 88dp container for the spill. */
+        const val INSET_X_DP = 80
+        const val INSET_Y_DP = 48
+        /** Tab row side padding in the shell (dock padding 7dp). */
+        const val TAB_PAD_DP = 7
+    }
+
+    /** Animated centre x in px (this view's coords); set by shell. */
     var centreX: Float = -1f
         set(v) { field = v; invalidate() }
-    /** 0..1 slide progress for the jelly stretch of the indicator. */
+    /** Kept for the shell slide; dash size stays fixed (reference). */
     var slideStretch: Float = 0f
         set(v) { field = v; invalidate() }
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val indicatorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = pal.accent
+    private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Logic.dockSelectedColor(
+            pal.accent,
+            Logic.accentTextOn(pal.accent, pal.dock, pal.text),
+            pal.dark
+        )
     }
 
     init {
@@ -557,41 +579,58 @@ class DockGlowView(
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-    fun tabCentre(index: Int): Float =
-        if (width == 0) -1f else width * (index + 0.5f) / tabCount
+    /**
+     * Centre x of a tab in this view's coordinates: inset + tab
+     * padding + equal share of the padded dock width, so the dash
+     * sits exactly over the real tab centre.
+     */
+    fun tabCentre(index: Int): Float {
+        if (width == 0) return -1f
+        val d = resources.displayMetrics.density
+        val dockWidth = width - 2f * INSET_X_DP * d
+        val pad = TAB_PAD_DP * d
+        return INSET_X_DP * d + pad +
+            (dockWidth - 2f * pad) * (index + 0.5f) / tabCount
+    }
 
     override fun onDraw(canvas: Canvas) {
         if (centreX < 0f || width == 0) return
         val d = resources.displayMetrics.density
         val cx = centreX
-        val cy = height / 2f
+        // Glow centre: y=46dp in the 88dp container (reference),
+        // i.e. 30dp below the dock top edge, on the selected icon.
+        val cy = (INSET_Y_DP + 46) * d
         val alphas = Logic.dockGlowAlphas(pal.dark)
-        val radius = 52f * d
-        glowPaint.shader = RadialGradient(
-            0f, 0f, radius,
-            intArrayOf(
-                Logic.withAlpha(pal.accent, alphas[0]),
-                Logic.withAlpha(pal.accent, alphas[1]),
-                Logic.withAlpha(pal.accent, alphas[2])
-            ),
-            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
-        )
-        canvas.save()
-        canvas.translate(cx, cy)
-        canvas.rotate(-16f)
-        canvas.scale(1.45f, 0.78f)
-        canvas.drawCircle(0f, 0f, radius, glowPaint)
-        canvas.restore()
-        glowPaint.shader = null
-        // 28x5dp pill indicator near the dock bottom, jelly-stretched
-        // while sliding (wider + thinner mid-slide).
-        val stretch = sin(slideStretch.coerceIn(0f, 1f) * Math.PI).toFloat()
-        val iw = (28f + 16f * stretch) * d
-        val ih = (5f - 1.2f * stretch) * d
-        val iy = height - 9f * d
+        if (alphas[0] > 0) {
+            // Reference: radiusX 74dp, stops 0 / 0.55 / 1.
+            val radius = Logic.dockGlowRadiusDp() * d
+            glowPaint.shader = RadialGradient(
+                0f, 0f, radius,
+                intArrayOf(
+                    Logic.withAlpha(pal.accent, alphas[0]),
+                    Logic.withAlpha(pal.accent, alphas[1]),
+                    Logic.withAlpha(pal.accent, alphas[2])
+                ),
+                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+            )
+            canvas.save()
+            // NO clip: the glow spills outside the dock and fades.
+            canvas.translate(cx, cy)
+            canvas.rotate(-8f) // reference tilt
+            canvas.scale(1f, 0.58f) // reference ellipse squash
+            canvas.drawCircle(0f, 0f, radius, glowPaint)
+            canvas.restore()
+            glowPaint.shader = null
+        }
+        // Top dash indicator: 26x5dp, y=6dp in the 88dp container
+        // (5dp gap above the dock top edge), fully rounded,
+        // centred exactly over the selected tab.
+        val dw = 26f * d
+        val dh = 5f * d
+        val dy = (INSET_Y_DP + 6) * d
         canvas.drawRoundRect(
-            RectF(cx - iw / 2, iy - ih / 2, cx + iw / 2, iy + ih / 2),
-            ih / 2, ih / 2, indicatorPaint
+            RectF(cx - dw / 2, dy, cx + dw / 2, dy + dh),
+            dh / 2, dh / 2, dashPaint
         )
     }
 }

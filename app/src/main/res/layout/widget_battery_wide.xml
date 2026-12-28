@@ -15,6 +15,7 @@
         android:orientation="vertical">
 
         <TextView
+        android:fontFamily="@font/mirasoft"
             android:id="@+id/widget_level"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -24,6 +25,7 @@
             android:textStyle="bold" />
 
         <TextView
+        android:fontFamily="@font/mirasoft"
             android:id="@+id/widget_state"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -39,6 +41,7 @@
         android:orientation="vertical">
 
         <TextView
+        android:fontFamily="@font/mirasoft"
             android:id="@+id/widget_power"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -48,6 +51,7 @@
             android:textStyle="bold" />
 
         <TextView
+        android:fontFamily="@font/mirasoft"
             android:id="@+id/widget_temp"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

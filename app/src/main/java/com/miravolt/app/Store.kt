@@ -420,6 +420,9 @@ object Store {
                 put("temp", s.tempC.toDouble()); put("s", s.screenOn)
                 s.chargeMah?.let { put("mah", it) }
                 if (s.watts > 0f) put("w", s.watts.toDouble())
+                // v0.4.9 health voltage cross-check (mv + coarse flag).
+                if (s.voltageMv > 0) put("mv", s.voltageMv)
+                if (s.voltageCoarse) put("vc", true)
             })
         }
         return arr.toString()
@@ -475,6 +478,18 @@ object Store {
     /** Add a sample if level changed or 5 minutes passed; returns true if stored. */
     @Synchronized
     fun addSample(ctx: Context, sample: Logic.Sample): Boolean {
+        // Cold cache on the main thread (v0.4.12): loadHistory
+        // would return empty and saveHistory would overwrite the
+        // real history file with this one sample. Queue on IO
+        // (preload first, same single-thread queue) instead.
+        if (onMainThread() &&
+            synchronized(this) { historyCache == null }
+        ) {
+            val app = remember(ctx)
+            preloadAsync(app)
+            runIo { addSample(app, sample) }
+            return false
+        }
         val history = loadHistory(ctx)
         val last = history.lastOrNull()
         val due = last == null || last.level != sample.level ||
@@ -573,6 +588,15 @@ object Store {
 
     @Synchronized
     fun addSession(ctx: Context, session: Logic.Session) {
+        // Same cold-cache guard as addSample (v0.4.12).
+        if (onMainThread() &&
+            synchronized(this) { sessionsCache == null }
+        ) {
+            val app = remember(ctx)
+            preloadAsync(app)
+            runIo { addSession(app, session) }
+            return
+        }
         val sessions = loadSessions(ctx)
         sessions.add(0, session)
         saveSessions(ctx, sessions)
@@ -677,17 +701,23 @@ object Store {
             val l = (o.opt("l") as Number).toInt()
             val c = o.opt("c"); val temp = o.opt("temp")
             val scr = o.opt("s"); val mah = o.opt("mah"); val w = o.opt("w")
+            val mv = o.opt("mv"); val vc = o.opt("vc")
             if (c !is Boolean || temp !is Number ||
                 (scr != null && scr !is Boolean) ||
                 (mah != null && mah !is Number) ||
-                (w != null && w !is Number)
+                (w != null && w !is Number) ||
+                (mv != null && mv !is Number) ||
+                (vc != null && vc !is Boolean) ||
+                (mv != null && !Logic.isIntegralNumber(mv))
             ) return damaged("history row $i")
             val mahInt = (mah as? Number)?.let {
                 if (it.toDouble() % 1.0 != 0.0) return damaged("history row $i")
                 it.toInt()
             }
             if (!Logic.isValidHistorySample(
-                    t, l, temp.toDouble(), mahInt, now, (w as? Number)?.toDouble()
+                    t, l, temp.toDouble(), mahInt, now,
+                    (w as? Number)?.toDouble(),
+                    (mv as? Number)?.toInt() ?: 0, vc as? Boolean ?: false
                 ))
                 return damaged("history row $i")
         }
@@ -943,6 +973,17 @@ object Store {
 
     @Synchronized
     fun upsertCharger(ctx: Context, profile: SmartLogic.ChargerProfile) {
+        // Same cold-cache guard as addSample (v0.4.12): renaming a
+        // charger from the UI before preload finished must not
+        // replace every charger profile with just the renamed one.
+        if (onMainThread() &&
+            synchronized(this) { chargersCache == null }
+        ) {
+            val app = remember(ctx)
+            preloadAsync(app)
+            runIo { upsertCharger(app, profile) }
+            return
+        }
         val list = loadChargers(ctx)
         val idx = list.indexOfFirst { it.id == profile.id }
         if (idx >= 0) list[idx] = profile else list.add(profile)

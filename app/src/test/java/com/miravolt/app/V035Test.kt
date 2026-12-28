@@ -33,7 +33,7 @@ class V035Test {
         // Screenshot bug: "Used: -9.2% (688 mAh)".
         val n = notif(period(65 * min, 65 * min - 10_000), null,
             sleep = Logic.SleepSplit(0, 10_000))
-        assertTrue(n.lines.any { it == "Used: 9.2% (688 mAh) in 1h 5m" })
+        assertTrue(n.lines.any { it == "Used: 9.2% (688 mAh) in 1h 5m since unplug" })
         assertTrue(n.lines.none { it.contains("-9.2") })
     }
 

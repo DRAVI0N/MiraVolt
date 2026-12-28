@@ -9,13 +9,14 @@ import org.junit.Test
 class V041Test {
 
     @Test fun dockGlowMiraHzMath() {
-        // MiraHz exact: r52dp, 1.45x0.78, rotate -16 -> spill extents.
-        val (hx, hy) = Logic.dockGlowHalfExtents()
-        assertTrue("hx=$hx", hx in 73f..75f)
-        assertTrue("hy=$hy", hy in 43f..46f)
-        // Gradient alphas centre / 0.55 / edge, Light vs Dark/AMOLED.
-        assertTrue(Logic.dockGlowAlphas(false).contentEquals(intArrayOf(0x40, 0x1A, 0)))
-        assertTrue(Logic.dockGlowAlphas(true).contentEquals(intArrayOf(0x70, 0x2D, 0)))
+        // v0.4.9 NEW MiraHz reference (MainScreen MiraDock):
+        // radiusX 74dp, tilt -8, scaleY 0.58, alpha 0.34 light /
+        // 0.42 dark, stops 0/0.55/1, glow spills outside the dock.
+        val (hx, hy) = Logic.dockGlowHalfExtents(67f, 72f)
+        assertTrue("hx=$hx", hx in 73f..74f)
+        assertTrue("hy=$hy", hy > 36f)
+        assertTrue(Logic.dockGlowAlphas(false).contentEquals(intArrayOf(87, 39, 0)))
+        assertTrue(Logic.dockGlowAlphas(true).contentEquals(intArrayOf(107, 48, 0)))
     }
 
     @Test fun jellySwitchGeometry() {

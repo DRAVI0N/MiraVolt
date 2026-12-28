@@ -110,23 +110,27 @@ object Theme {
 fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
 /**
- * MiraHz fonts (v0.4.1): Space Grotesk body + JetBrains Mono labels.
- * Both OFL-licensed (see README); copied from MiraHz res/font.
+ * MiraSoft Rounded (v0.4.9): the only app font, same files as MiraHz
+ * res/font (regular/medium/semibold/bold). Old fonts removed;
+ * label/mono places use MiraSoft weights.
+ * Loading is crash-safe: any failure falls back to the system font.
  * Central helper so every TextView gets the font, dialogs included.
  */
 object Fonts {
-    private var cache = HashMap<Int, Typeface>()
+    private val cache = java.util.concurrent.ConcurrentHashMap<Int, Typeface>()
     fun get(ctx: Context, resId: Int): Typeface =
         cache.getOrPut(resId) {
             try { ctx.resources.getFont(resId) }
             catch (_: Exception) { Typeface.DEFAULT }
         }
     fun body(ctx: Context, bold: Boolean): Typeface = get(
-        ctx, if (bold) R.font.space_grotesk_bold else R.font.space_grotesk_regular
+        ctx, if (bold) R.font.mirasoft_bold else R.font.mirasoft_regular
     )
-    fun medium(ctx: Context): Typeface = get(ctx, R.font.space_grotesk_medium)
+    fun medium(ctx: Context): Typeface = get(ctx, R.font.mirasoft_medium)
+    fun semibold(ctx: Context): Typeface = get(ctx, R.font.mirasoft_semibold)
+    /** Label font: MiraSoft by weight (old mono font deleted). */
     fun mono(ctx: Context, bold: Boolean = false): Typeface = get(
-        ctx, if (bold) R.font.jetbrains_mono_semibold else R.font.jetbrains_mono_regular
+        ctx, if (bold) R.font.mirasoft_semibold else R.font.mirasoft_medium
     )
     /** Apply the body font to every TextView under [root] (dialogs). */
     fun applyAll(root: View) {
@@ -623,12 +627,18 @@ object Ui {
         layoutParams = LinearLayout.LayoutParams(1, ctx.dp(hDp))
     }
 
-    /** Card heading (MiraHz: no accent bar, Space Grotesk Bold). */
+    /**
+     * Card heading (MiraHz: no accent bar, MiraSoft Bold).
+     * v0.4.33: title takes remaining width and wraps to 2 lines
+     * instead of ellipsizing — "Current session" / "Battery
+     * temperature" were cut in half-width Home cards.
+     */
     fun cardTitle(ctx: Context, pal: Palette, title: String): LinearLayout {
         val r = row(ctx)
         r.addView(text(ctx, title, 18f, pal.text, bold = true).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 2
         })
         return r
     }
@@ -730,7 +740,7 @@ object Ui {
         }
 
     /**
-     * Group label (MiraHz): JetBrains Mono 11sp, all caps,
+     * Group label (MiraHz): MiraSoft Semibold 11sp, all caps,
      * letterSpacing 0.08, margins top 24 / bottom 10 / start 4.
      */
     fun groupTitle(ctx: Context, pal: Palette, title: String): TextView =
@@ -761,6 +771,27 @@ object Ui {
         v.ellipsize = android.text.TextUtils.TruncateAt.END
         r.addView(l); r.addView(v)
         return r
+    }
+
+    /**
+     * Label above, value below (v0.4.33 half-width Home cards):
+     * long values like "6.7%/h • 2h 47m • 18.8% (1336 mAh)"
+     * wrap in full instead of squeezing/ellipsizing the label.
+     * Returns the column; value view is child index 1.
+     */
+    fun stackedLabelValue(
+        ctx: Context, pal: Palette, label: String, value: String
+    ): LinearLayout {
+        val col = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = ctx.dp(8) }
+        }
+        col.addView(text(ctx, label, 13f, pal.muted))
+        col.addView(text(ctx, value, 15f, pal.text, bold = true))
+        return col
     }
 }
 
@@ -842,6 +873,7 @@ class ChartView(
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val axis = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 11f * resources.displayMetrics.density
+        typeface = Fonts.mono(ctx, false)
     }
     private val grid = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 1f }
 
@@ -982,6 +1014,7 @@ class CapacityChartView(
     }
     private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = pal.muted; textSize = 11f * resources.displayMetrics.density
+        typeface = Fonts.mono(ctx, false)
     }
     init { isClickable = true; contentDescription = "Capacity over time chart" }
     override fun onMeasure(w: Int, h: Int) =

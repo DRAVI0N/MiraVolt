@@ -167,7 +167,9 @@ class V047Test {
         val style = source("MiraStyle.kt")
         val store = source("Store.kt")
         // Dock/header M1-M6
-        assertTrue(main.contains("FrameLayout.LayoutParams(-1, dp(72))"))
+        // v0.4.9 new reference: 88dp container, 72dp dock bottom.
+        assertTrue(main.contains("FrameLayout.LayoutParams(-1, dp(88))"))
+        assertTrue(main.contains("dp(72), Gravity.BOTTOM"))
         assertTrue(main.contains("setMargins(dp(20), 0, dp(20), dp(16))"))
         assertTrue(main.contains("setMargins(dp(20), dp(6), dp(20), 0)"))
         assertTrue(main.contains("dp(38), dp(38)"))

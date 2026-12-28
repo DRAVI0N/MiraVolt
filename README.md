@@ -6,11 +6,11 @@ module, no AndroidX, **no internet permission**, no account, no ads.
 
 **No internet connection needed** — MiraVolt works fully offline.
 
-**Download:** [MiraVolt 0.4.7 release](https://github.com/DRAVI0N/MiraVolt/releases/tag/v0.4.7)
+**Download:** [MiraVolt 0.4.34 release](https://github.com/DRAVI0N/MiraVolt/releases/tag/v0.4.34)
 (APK + Kotlin source ZIP + APKTool M smali source ZIP)
 
 - Package `com.miravolt.app`
-- Version **0.4.7** (versionCode 19), minSdk 26, targetSdk 35
+- Version **0.4.34** (versionCode 46), minSdk 26, targetSdk 35
 - Optional read-only Shizuku extras (`dev.rikka.shizuku:api/provider:13.1.5`);
   the app works fully without Shizuku
 
@@ -29,8 +29,8 @@ module, no AndroidX, **no internet permission**, no account, no ads.
   applies when the needed permission already exists
 - Light, Dark, AMOLED and System themes, accent colours including
   quick-picks `#ABFF19` and `#0042FF`, Dynamic colours (Android 12+)
-- MiraHz-matching UI: floating header and dock with glow and sliding
-  indicator, jelly switches, bottom-sheet dialogs, bento-grid Home,
+- MiraHz-matching UI: floating header and dock with spill glow and
+  top dash indicator, jelly switches, bottom-sheet dialogs, bento-grid Home,
   sorted Settings with one row per feature
 
 Honest numbers: estimates are labelled, and odd values reported by a
@@ -41,7 +41,7 @@ clean numbers.
 
 Canonical: Gradle 8.9 + AGP 8.7.3 + Kotlin 2.0.21
 (`:app:assembleRelease`, `:app:testDebugUnitTest`). Needs Android SDK
-platform 35. 153 unit tests pass in v0.4.7.
+platform 35. 171 unit tests pass in v0.4.9.
 
 `build.sh` is an equivalent manual pipeline (aapt2 + kotlinc + d8 +
 apksigner) used on the build VM. It expects JDK 17, kotlinc, SDK
@@ -75,6 +75,7 @@ style, themes and ripple. Fresh installs get Light theme, accent
 keep their saved choices. No internet permission, no new permissions,
 every existing option, setting and history kept.
 
-Fonts: Space Grotesk and JetBrains Mono, both under the SIL Open
-Font License 1.1 (OFL). Font files live in `app/src/main/res/font/`;
-the OFL permits bundling/redistribution with the licence note here.
+Font: MiraSoft Rounded (regular/medium/semibold/bold), the only
+app font since v0.4.9, same files as MiraHz. Font files live in
+`app/src/main/res/font/`; OFL licence at
+`app/src/main/assets/licenses/OFL-MiraSoft.txt`.

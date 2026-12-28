@@ -2,6 +2,7 @@ package com.miravolt.app
 
 import android.app.Notification
 import android.app.NotificationChannel
+import android.app.AlarmManager
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -195,7 +196,10 @@ object Notify {
         val builder = Notification.Builder(ctx, monitorChannelId(ctx))
             .setContentIntent(openAppIntent(ctx))
             .setOngoing(true)
-            .setShowWhen(Store.notifKeepTop(ctx))
+            // Always show the post time (v0.4.30): a stale
+            // notification must look stale, never fresh.
+            .setShowWhen(true)
+            .setWhen(System.currentTimeMillis())
             .setOnlyAlertOnce(true)
             .setVisibility(
                 if (Store.notifLockscreen(ctx)) Notification.VISIBILITY_PUBLIC
@@ -219,7 +223,8 @@ object Notify {
         }
         val now = System.currentTimeMillis()
         val design = Battery.designCapacityMah(ctx)
-        val estimated = Logic.healthEstimate(Store.loadSessions(ctx), design).estimatedMah
+        val estimated = Logic.healthEstimate(
+            Store.loadSessions(ctx), design, Store.loadHistory(ctx)).estimatedMah
         val capacity = estimated?.toInt()?.takeIf { it in 500..20000 } ?: design
         val precise = Logic.precisePercent(snap.chargeCounterMah, capacity, snap.level, design)
         val approx = if (snap.voltageApprox) "~" else ""
@@ -247,15 +252,25 @@ object Notify {
         }
         samples.addAll(history.filter { it.t in periodStart..now })
         samples.add(Logic.Sample(now, snap.level, snap.charging, snap.tempC,
-            snap.screenOn, snap.chargeCounterMah, snap.watts))
+            snap.screenOn, snap.chargeCounterMah, snap.watts,
+            snap.voltageMv, snap.voltageApprox))
         val period = Logic.periodStats(samples, periodStart, now, snap.charging, capacity)
         val drain = if (snap.charging) null else Logic.drainStats(samples, capacity)
+        // Period-split fallbacks (v0.4.30): Active sat on
+        // "Measuring" while the screen split already had
+        // 30m/2.9% — estimate from the split, labelled est.
+        val activeEstimate = if (!snap.charging && drain?.activePerHour == null)
+            Logic.periodDrainFallback(period, screenOn = true) else null
+        val idlePeriodEstimate = if (!snap.charging && drain?.idlePerHour == null)
+            Logic.periodDrainFallback(period, screenOn = false) else null
         // No screen-off data this period: estimate idle from the last 24h
         // of history instead of sitting on "Measuring" (v0.3.5).
-        val idleEstimate = if (!snap.charging && drain?.idlePerHour == null)
+        val idleEstimate = if (!snap.charging && drain?.idlePerHour == null &&
+            idlePeriodEstimate == null)
             Logic.idleDrainEstimate24h(
                 history + Logic.Sample(now, snap.level, snap.charging,
-                    snap.tempC, snap.screenOn, snap.chargeCounterMah),
+                    snap.tempC, snap.screenOn, snap.chargeCounterMah,
+                    snap.watts, snap.voltageMv, snap.voltageApprox),
                 now, capacity
             ) else null
         val sleep = if (snap.charging) null else {
@@ -273,10 +288,13 @@ object Notify {
             currentMa = snap.currentMa, watts = snap.watts,
             voltageApprox = snap.voltageApprox, tempC = snap.tempC,
             period = period,
-            activePerHour = drain?.activePerHour,
-            idlePerHour = drain?.idlePerHour ?: idleEstimate,
+            activePerHour = drain?.activePerHour ?: activeEstimate,
+            idlePerHour = drain?.idlePerHour ?: idlePeriodEstimate ?: idleEstimate,
             sleep = sleep,
-            idleEstimated = drain?.idlePerHour == null && idleEstimate != null,
+            idleEstimated = drain?.idlePerHour == null &&
+                (idlePeriodEstimate != null || idleEstimate != null),
+            activeEstimated = drain?.activePerHour == null &&
+                activeEstimate != null,
             showDrain = Store.notifShowDrain(ctx),
             showScreen = Store.notifShowScreen(ctx),
             showSleep = Store.notifShowSleep(ctx)
@@ -289,24 +307,67 @@ object Notify {
             .build()
     }
 
-    /** Start of the current charging/discharging period. */
+    /**
+     * Post the monitor notification directly (watchdog path,
+     * v0.4.30): works even when ColorOS killed the service, so
+     * the lockscreen copy is never hours old. Records the post
+     * time so staleness is measurable. IO thread only.
+     */
+    fun postMonitor(ctx: Context, snap: Snapshot): Boolean {
+        if (!Store.monitoring(ctx)) return false
+        return try {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager
+            val notification = monitorNotification(ctx, snap)
+            if (!Store.monitoring(ctx)) return false
+            if (Store.notifKeepTop(ctx)) nm.cancel(ID_MONITOR)
+            nm.notify(ID_MONITOR, notification)
+            if (!Store.monitoring(ctx)) {
+                nm.cancel(ID_MONITOR); return false
+            }
+            Store.prefs(ctx).edit()
+                .putLong("last_notif_t", System.currentTimeMillis()).apply()
+            true
+        } catch (_: Exception) {
+            // Rich build failed: basic level/state still beats
+            // a silently stale notification.
+            try {
+                if (!Store.monitoring(ctx)) return false
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+                    as NotificationManager
+                nm.notify(ID_MONITOR,
+                    monitorNotification(ctx, snap, basicOnly = true))
+                if (!Store.monitoring(ctx)) {
+                    nm.cancel(ID_MONITOR); return false
+                }
+                Store.prefs(ctx).edit()
+                    .putLong("last_notif_t", System.currentTimeMillis()).apply()
+                true
+            } catch (_: Exception) { false }
+        }
+    }
+
+    /**
+     * Start of the current charging/discharging period. The stored
+     * start is validated against history (v0.4.11): a charge event
+     * after it (flip missed while the service was dead) makes it
+     * stale and the history-derived start wins, so Used/Charged
+     * never spans a charge the user already did.
+     */
     fun periodStartMs(ctx: Context, snap: Snapshot,
                       history: List<Logic.Sample>, now: Long): Long {
         val prefs = Store.prefs(ctx)
-        if (snap.charging) {
-            val sessionStart = prefs.getLong("active_session_start", 0)
-            if (sessionStart in 1..now) return sessionStart
+        val stored = when {
+            snap.charging -> prefs.getLong("active_session_start", 0)
+                .takeIf { it in 1..now }
+                ?: prefs.getLong("period_start_t", 0)
+            prefs.contains("period_charging") &&
+                prefs.getBoolean("period_charging", snap.charging) ==
+                    snap.charging ->
+                prefs.getLong("period_start_t", 0)
+            else -> 0L
         }
-        if (prefs.contains("period_charging") &&
-            prefs.getBoolean("period_charging", snap.charging) == snap.charging) {
-            val start = prefs.getLong("period_start_t", 0)
-            if (start in 1..now) return start
-        }
-        // Derive from history: first sample of the current state run.
-        val sorted = history.sortedBy { it.t }
-        var start = sorted.firstOrNull()?.t ?: now
-        for (sample in sorted) if (sample.charging != snap.charging) start = sample.t
-        return start.coerceIn(1, now)
+        return Logic.currentPeriodStart(history, snap.charging, now, stored)
     }
 
     fun startOfToday(): Long {
@@ -339,7 +400,9 @@ object Engine {
         if (!Store.monitoring(ctx)) return
         Store.addSample(
             ctx,
-            Logic.Sample(now, snap.level, snap.charging, snap.tempC, snap.screenOn, snap.chargeCounterMah, snap.watts)
+            Logic.Sample(now, snap.level, snap.charging, snap.tempC, snap.screenOn,
+                snap.chargeCounterMah, snap.watts, snap.voltageMv,
+                snap.voltageApprox)
         )
         integrateThroughput(ctx, snap, now, lastProcess)
         trackSession(ctx, snap, now)
@@ -688,7 +751,8 @@ object Engine {
             val now = System.currentTimeMillis()
             val history = Store.loadHistory(ctx)
             val design = Battery.designCapacityMah(ctx)
-            val est = Logic.healthEstimate(Store.loadSessions(ctx), design)
+            val est = Logic.healthEstimate(
+                Store.loadSessions(ctx), design, history)
                 .estimatedMah?.toInt()
             val capacity = if (est != null && est in 500..20000) est else design
             val recent = Logic.recentRatePerHour(history, now)
@@ -756,7 +820,8 @@ object Engine {
             )
             if (healthIds.isNotEmpty()) {
                 val design = Battery.designCapacityMah(ctx)
-                val est = Logic.healthEstimate(Store.loadSessions(ctx), design)
+                val est = Logic.healthEstimate(
+                    Store.loadSessions(ctx), design, Store.loadHistory(ctx))
                 val healthText = est.estimatedMah?.let {
                     "Health %.0f%%".format(Logic.healthPercent(it, design))
                 } ?: "Health learning"
@@ -777,6 +842,7 @@ object Engine {
 
     fun ensureService(ctx: Context) {
         if (!Store.monitoring(ctx)) return
+        Watchdog.schedule(ctx)
         try {
             val i = Intent(ctx, MonitorService::class.java)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i)
@@ -788,6 +854,7 @@ object Engine {
     }
 
     fun stopService(ctx: Context) {
+        Watchdog.cancel(ctx)
         try {
             ctx.stopService(Intent(ctx, MonitorService::class.java))
         } catch (_: Exception) {
@@ -813,11 +880,24 @@ class MonitorService : Service() {
     @Volatile private var lastCurrentMa: Int? = null
     @Volatile private var lastTempC = -100f
     private fun refreshMs() = Store.notifRefreshSec(this) * 1000L
+    @Volatile private var lastSampleAt = 0L
     private val ticker = object : Runnable {
         override fun run() {
             // Building the rich notification loads history: IO thread.
             val snap = Battery.snapshot(this@MonitorService)
-            Store.runIo { refreshNotification(snap, force = true) }
+            val now = System.currentTimeMillis()
+            if (now - lastSampleAt >= 5 * 60 * 1000L) {
+                // Periodic sample (v0.4.30): history used to grow
+                // only on battery/screen events, so long screen-on
+                // stretches left >30m gaps and drain/split went
+                // sparse. addSample dedupes; 5m cadence is enough.
+                lastSampleAt = now
+                Engine.processAsync(this@MonitorService, snap) {
+                    refreshNotification(snap, force = true)
+                }
+            } else {
+                Store.runIo { refreshNotification(snap, force = true) }
+            }
             handler.postDelayed(this, refreshMs())
         }
     }
@@ -863,8 +943,17 @@ class MonitorService : Service() {
                 val s = Battery.snapshot(context, intent.takeIf {
                     it.action == Intent.ACTION_BATTERY_CHANGED
                 })
+                // Screen-on catch-up is forced (v0.4.30):
+                // ACTION_SCREEN_ON fires at lockscreen wake,
+                // before unlock, so the lockscreen copy must
+                // refresh immediately, not after unlock/app open
+                // and never behind the refresh throttle.
+                val wake = intent.action == Intent.ACTION_SCREEN_ON ||
+                    intent.action == Intent.ACTION_USER_PRESENT
                 // Sampling + rich notification on IO, in queue order.
-                Engine.processAsync(context, s) { refreshNotification(s) }
+                Engine.processAsync(context, s) {
+                    refreshNotification(s, force = wake)
+                }
             }
         }
         receiver = r
@@ -872,10 +961,12 @@ class MonitorService : Service() {
             addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
         }
         registerReceiver(r, filter)
+        Watchdog.schedule(this)
         lastNotifAt = System.currentTimeMillis()
         lastLevel = snap.level; lastCharging = snap.charging
         lastScreenOn = snap.screenOn
@@ -893,11 +984,16 @@ class MonitorService : Service() {
         if (!Store.monitoring(this)) return
         val now = System.currentTimeMillis()
         val plugFlip = snap.charging != lastCharging
-        // Don't update when screen is off (default on): skip timer and
-        // event refreshes while dark, except a plug flip the user should
-        // see on wake. Screen-on itself is significant below, so the
-        // notification catches up as soon as the screen lights.
-        if (!snap.screenOn && Store.notifNoUpdateScreenOff(this) && !plugFlip) {
+        // Don't update when screen is off (default on): same-level
+        // ticks while dark are skipped to save battery, but a
+        // plug flip, a level change or 15m of age always posts
+        // (v0.4.30 — the lockscreen copy was 80m old). Screen-on
+        // itself is forced by the receiver, so wake catches up
+        // on the lockscreen immediately.
+        if (!Logic.shouldRefreshNotification(
+                snap.screenOn, Store.notifNoUpdateScreenOff(this),
+                plugFlip, snap.level != lastLevel, now - lastNotifAt)
+        ) {
             lastScreenOn = false
             return
         }
@@ -930,7 +1026,16 @@ class MonitorService : Service() {
             lastCharging = snap.charging; lastScreenOn = snap.screenOn
             lastCurrentMa = snap.currentMa
             lastTempC = snap.tempC
+            Store.prefs(this).edit().putLong("last_notif_t", now).apply()
         } catch (_: Exception) {
+            // Never fail silently stale (v0.4.30): if the rich
+            // build throws, post the basic level/state copy.
+            if (Notify.postMonitor(this, snap)) {
+                lastNotifAt = System.currentTimeMillis()
+                lastLevel = snap.level
+                lastCharging = snap.charging
+                lastScreenOn = snap.screenOn
+            }
         }
     }
 
@@ -958,6 +1063,72 @@ class MonitorService : Service() {
             }
         }
         super.onDestroy()
+    }
+}
+
+/**
+ * Watchdog alarm (v0.4.30): ColorOS can kill the foreground
+ * service while discharging; the dynamic screen-on receiver
+ * dies with it and the notification stays stale for hours.
+ * An inexact 15-minute alarm (no new permission) wakes the
+ * process, samples, re-posts the notification directly and
+ * tries to restart the service. Cancelled on Service OFF.
+ */
+object Watchdog {
+    private fun pendingIntent(ctx: Context): PendingIntent {
+        val i = Intent(ctx, WatchdogReceiver::class.java)
+        return PendingIntent.getBroadcast(
+            ctx, 41, i,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun schedule(ctx: Context) {
+        if (!Store.monitoring(ctx)) return
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE)
+                as AlarmManager
+            am.setInexactRepeating(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + Logic.NOTIF_MAX_STALE_MS,
+                Logic.NOTIF_MAX_STALE_MS,
+                pendingIntent(ctx)
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    fun cancel(ctx: Context) {
+        try {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE)
+                as AlarmManager
+            am.cancel(pendingIntent(ctx))
+        } catch (_: Exception) {
+        }
+    }
+}
+
+class WatchdogReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (!Store.monitoring(context)) {
+            Watchdog.cancel(context)
+            return
+        }
+        val snap = Battery.snapshot(context)
+        val pending = goAsync()
+        val app = context.applicationContext
+        Store.preloadAsync(app)
+        Store.runIo {
+            try {
+                if (Store.monitoring(app)) {
+                    Engine.process(app, snap)
+                    Notify.postMonitor(app, snap)
+                    Engine.ensureService(app)
+                }
+            } finally {
+                pending.finish()
+            }
+        }
     }
 }
 

@@ -14,7 +14,9 @@ object Logic {
         val tempC: Float,
         val screenOn: Boolean,
         val chargeMah: Int? = null, // remaining charge counter, if reported
-        val watts: Float = 0f // live power at sample time; 0 = not reported (v0.3)
+        val watts: Float = 0f, // live power at sample time; 0 = not reported (v0.3)
+        val voltageMv: Int = 0, // v0.4.9: battery voltage; 0 = not reported
+        val voltageCoarse: Boolean = false // true = whole-volts only (OPPO)
     )
 
     data class Session(
@@ -52,21 +54,1398 @@ object Logic {
      */
 
     /**
-     * Fractional % drop from the charge counter, or null to fall back to
-     * the level drop. A counter drop far beyond the level drop (more than
-     * levelDrop + 3%) is a counter glitch/reset, not real drain — trusting
-     * it once produced a 92%/h idle rate (Chowkidar v0.3.5 probe).
+     * Shared charge-counter glitch guard (v0.4.9), used by drain AND
+     * health paths: a counter delta implying far more percent than the
+     * level actually moved (more than levelDelta + 3%) is a counter
+     * reset/glitch, not real charge. A flat level with a sane small
+     * counter delta still passes (fractional % is real).
      */
+    fun counterImpliedPercent(
+        counterDeltaMah: Float, referenceCapacityMah: Int
+    ): Float? {
+        if (referenceCapacityMah !in 500..20000) return null
+        if (!counterDeltaMah.isFinite()) return null
+        return kotlin.math.abs(counterDeltaMah) * 100f / referenceCapacityMah
+    }
+
+    fun isCounterGlitch(
+        counterDeltaMah: Float, levelDeltaPercent: Int,
+        referenceCapacityMah: Int
+    ): Boolean {
+        val implied = counterImpliedPercent(
+            counterDeltaMah, referenceCapacityMah) ?: return true
+        return implied > kotlin.math.abs(levelDeltaPercent) + 3f
+    }
+
+    /**
+     * Guard reference when capacity/design is unknown (v0.4.14):
+     * remaining counter / level estimates full capacity, the
+     * same derivation dischargePeriods has used since v0.4.12.
+     * Null when the pair cannot imply a plausible capacity
+     * (500..20000) — the counter reading is then unguardable
+     * and must not count, instead of counting unguarded (the
+     * 0.4.13 bug: capacity 0 switched the glitch guard off and
+     * a 2000 mAh reset read as real usage). Not coerced into
+     * range: an out-of-range derivation is itself evidence the
+     * counter/level pair is inconsistent.
+     */
+    private fun derivedCapacityMah(counterMah: Int?, level: Int): Int? {
+        if (counterMah == null || counterMah <= 0) return null
+        if (level !in 1..100) return null
+        return (counterMah * 100 / level).takeIf { it in 500..20000 }
+    }
+
+    /**
+     * One robust reference capacity for a period/session when
+     * capacity/design is unknown (v0.4.17, guarded v0.4.18).
+     * Only own-state samples count — a stale opposite-state
+     * sample poisoned the reference in both periodStats
+     * (v0.4.16) and chargingDetail's direct-gain guard. The
+     * earliest sample alone is not trusted either: it can be
+     * the glitch (2000 mAh at 80% before sane 6000 -> 5925
+     * read 3.0% for 75 mAh). Derived counter/level references
+     * vote by median, except a counter reset makes the
+     * post-reset majority wrong (7500, then 5063/5032) — sane
+     * segment deltas (75 mAh per 1% = 7500) then pick the
+     * derived reference closest to them.
+     *
+     * v0.4.18 guards on that exception, because a consistent
+     * glitch pair abused it: 2000 at 80% -> 1975 at 79% was
+     * the lone segment candidate (2500) and beat a sane
+     * ~7500 majority, so Used read "7.0% (175 mAh)" for a 1%
+     * drop and a sane 1500 mAh charging gain was rejected.
+     * A candidate far from the median may override it only
+     * when (a) a derived reference OUTSIDE the candidate
+     * segment corroborates it (the pre-reset sample does;
+     * the glitch pair only corroborates itself), (b) a strict
+     * derived majority's own segment slope is the candidate
+     * (post-reset samples slope to 7500 while their absolute
+     * derived value is offset; a sane majority never slopes
+     * to the glitch pair's candidate), and (c) the picked
+     * reference fits every segment's level movement at least
+     * as well as the median (flat 75 mAh segments imply 3%
+     * against 2500 while the level never moved).
+     *
+     * Exactly two derived references that disagree by more
+     * than 25% have no majority at all — the upper median
+     * arbitrarily picked 20000 over 7500 and a glitch direct
+     * gain of 4000 mAh for +20% was accepted (v0.4.18).
+     * That is honestly null. Null = no honest reference.
+     *
+     * v0.4.19 guards the bypass of (a)+(b): a glitch trio
+     * (1250/1275/1275, derived 2500 x3) plus a sane strict
+     * majority (4500/4525, derived ~7500 x5) whose only
+     * level move was one stuck segment (25 mAh / 1%, slope
+     * 2500) — the duplicate trio sample corroborated the
+     * candidate, the stuck segment satisfied (b), level fit
+     * tied, and 2500 beat the 5-vs-3 majority (sane 1500
+     * mAh gain null, glitch 500 accepted; tie 3-vs-3 too).
+     * Now an override must also: (d) respect direction and
+     * physics — a below-median candidate backed by 3+
+     * candidate-valued samples is the stuck/glitch-trio
+     * shape and the derived majority wins (the lone-witness
+     * counter jump-up of v0.4.14, candidate below an offset
+     * median, still overrides), and majority remaining
+     * counters must fit inside the candidate capacity
+     * (4500 mAh remaining kills a 2500 candidate);
+     * (e) be corroborated by a sample that
+     * is not part of the same contiguous candidate cluster
+     * as a candidate segment (a duplicate trio member is
+     * not an independent witness; the pre-reset sample is);
+     * and (f) match the majority cluster's aggregate slope
+     * over all its level moves, not one stuck/jump segment
+     * while the rest contradict it — and when 3+ derived
+     * samples back the candidate, the majority must slope
+     * to it over at least 2% of level movement, so a lone
+     * stuck segment cannot outvote a derived majority.
+     *
+     * v0.4.20 fixes the count variant of that hole: (f)'s
+     * 2% requirement was keyed on candidate backing, so a
+     * glitch pair (7500 at 50% x2, derived 15000) or a
+     * single witness (3000 at 60%, derived 5000) plus a
+     * strict sane majority of 5-6 whose only level move
+     * was one 1% jump/stuck segment still overrode the
+     * majority (glitch 3000/1000 mAh accepted, sane 1500
+     * null; below-pair 1250 at 50% x2 against a low-level
+     * majority whose counters fit inside the 2500
+     * candidate, sane 1500 null, glitch 500 accepted;
+     * discharge mirrors wrong too). The requirement is
+     * now keyed on the majority itself: a majority of 3+
+     * derived votes must slope to the candidate over at
+     * least 2% of level movement, however few samples
+     * corroborate the candidate. Only a majority of 2 —
+     * the counter-reset (6000 at 80% -> 4000 at 79% ->
+     * 3925 at 78%) and counter jump-up (3750 at 50% ->
+     * 5750 at 51% -> 5825 at 52%) shapes — may still
+     * override on a single 1% slope segment.
+     *
+     * v0.4.21 fixes four round-5 variants. (1) The
+     * candidate-agrees-with-median early return used a
+     * loose 25% tolerance, so a single witness derived
+     * 6000/9000 within 25% of a strict sane majority of
+     * 5-6 (~7500) flipped it through one stuck/jump
+     * segment (glitch 1200/1800 accepted, sane 1500
+     * null); agreement is now the same 15% cluster
+     * tolerance as everywhere else, and anything looser
+     * goes through the full override guards. (2) An
+     * above tie (derived 15000 x3-4 vs ~7500 x3-4) let
+     * the upper median arbitrarily pick the glitch
+     * cluster (glitch 3000 accepted, sane 1500 null); a
+     * median cluster with no strict majority over far
+     * votes, when the slope candidate agrees with it (or
+     * there is no slope candidate), is honestly null,
+     * like two disagreeing samples. (3) Spread sane
+     * votes with a tight median cluster of only 2 let a
+     * 1% stuck/jump segment override five sane votes
+     * (glitch 3000/500 accepted, sane 1500 null;
+     * discharge "7.0% (1050 mAh)"); the 2% requirement
+     * now counts every derived vote that disagrees with
+     * the candidate, not just the tight cluster, and an
+     * override also fails when spread non-candidate
+     * votes at least match the tight cluster. (4) One
+     * flat duplicate of the last sample inflated the
+     * reset/jump-up offset majority from 2 to 3 and the
+     * 2% rule blocked the override (2.481%/1.670%
+     * instead of 2.0%); a single exact flat repeat in
+     * that shape — witness level-adjacent before the
+     * offset cluster, continuous level progression —
+     * carries no new evidence and does not count toward
+     * the 2% threshold.
+     *
+     * v0.4.22 is a principled redesign of the vote, after
+     * round 6 showed the patches fighting each other.
+     * Flat repeats still vote (persistence is majority
+     * evidence, v0.4.19/20), so the fixes are in how a
+     * tie, an ambiguous candidate and a duplicate-heavy
+     * offset majority are judged. (1) A clean tie (a far
+     * cluster at least matching the median cluster) is
+     * resolved by slope evidence, not by the arbitrary
+     * upper median: self-consistent slope segments
+     * (slope and both endpoint derived values agreeing)
+     * moving at least 2% and outmoving the opposing
+     * side pick that side — a glitch cluster of flat
+     * repeats (15000 x3) tying a sane cluster sloping
+     * to 7500 over 2% read sane 1500 null / glitch 3000
+     * accepted, discharge "1.0% (150 mAh)" for a 2%
+     * drop. With only weak slope evidence a
+     * below-median candidate still cannot flip the
+     * median (the v0.4.19 stuck-trio tie, and a stale
+     * 2500 pair against a 20-21% majority), while a
+     * candidate at/above the median in a tie is
+     * honestly null (v0.4.21 above tie). (2)
+     * Disagreement is 15% everywhere: two samples 20%
+     * apart (9000 vs 7500) and a 20-25% tie (9000 x3
+     * flat vs sane ~7500, jump segment sloping to 9000)
+     * are no majority, where the old 25% far threshold
+     * let the upper median stand and glitch 1800 was
+     * accepted. (3) Candidate agreement within 15%
+     * returns the median vote, not the picked minority
+     * witness (6520 picked over a ~7483 majority: sane
+     * 1500 null, glitch 1304 accepted). (4) An override
+     * candidate only 15-25% from the median is ambiguous
+     * small-offset/stuck evidence and the majority wins
+     * — a sane majority of 3 with one flat duplicate
+     * was flipped by a single 6000/9000 witness through
+     * the v0.4.21 duplicate discount; a real counter
+     * reset/jump-up offset is far (>25%: 7500 vs
+     * 5063/11201). (5) The corroborating witness must
+     * sit next to the majority cluster in derived order
+     * with a continuous level (within 1%): a stale
+     * witness far from the cluster corroborates
+     * nothing. (6) Flat duplicates of the reset/jump-up
+     * last sample (x3 read 2.490%/1.670% instead of
+     * 2.0%) count once toward the 2%-slope threshold
+     * when the witness is level-adjacent in progression
+     * (80 -> 79, 50 -> 51) — distinct evidence, not
+     * persistence, is what that threshold measures; a
+     * same-level witness gets no such discount.
+     *
+     * v0.4.23 fixes the round-7 variants of that design.
+     * (1) Both tie clusters sloping self-consistently
+     * (glitch 15000 over 2% vs sane 7500 over 1%) won
+     * the span contest for the glitch (sane 1500 null,
+     * glitch 3000 accepted; 4 vs 4 and discharge the
+     * same): slope evidence on both sides is evidence
+     * for neither, whatever the span difference, and
+     * the tie is honestly null — while sane slope
+     * against glitch flat repeats still picks sane.
+     * (2) Equal tight clusters within 15% (8400 x3 flat
+     * vs sane 7500 sloping; exact-15% 8625; two samples
+     * 12-15% apart) merged into one loose cluster and
+     * the upper median stood (sane 1500 null, glitch
+     * 1680 accepted): equal tight clusters are a tie at
+     * any separation, resolved by slope evidence or
+     * honestly null, with no 15% discontinuity. (3) A
+     * same-level or level-gap-2 reset/jump-up witness
+     * with a duplicated last sample (5925 at 79% ->
+     * 4000 at 79% -> 3925 at 78% twice read 1.48%
+     * instead of 1.0% (75 mAh); gap-2 6075 at 81% read
+     * 3.48% for 3%) got no duplicate discount and, at
+     * gap 2, no corroboration: a counter-discontinuity
+     * witness next to the offset cluster now counts at
+     * any level gap, guarded by the offset size so the
+     * v0.4.20 stuck shape still cannot flip a majority.
+     * (4) Wide-spread votes with no tight majority
+     * (7500, 7500, 9000, 10000, 11000, 12000, 15000,
+     * 15000) made the isolated upper median 11000 a
+     * fake consensus (sane 1500 null, glitch 2200
+     * accepted): a median with no tight pair of votes
+     * near it is not a consensus and reads honestly
+     * null, while spread votes around a tight pair at
+     * the median (v0.4.21) still stand.
+     *
+     * v0.4.24 fixes the round-8 variants. (1) Slope
+     * span was summed over segment traversals, so
+     * oscillation manufactured it: a glitch cluster
+     * derived 15000 x4 by bouncing 7500 at 50% ->
+     * 7650 at 51% twice read as a 2% slope span and
+     * beat sane flat repeats in a tie (sane 1500 null,
+     * glitch 3000 accepted), and a sane majority
+     * oscillating 4500 at 60% -> 4550 at 61% twice let
+     * one stuck segment meet the override's 2%
+     * majority-slope requirement (sane 1500 null,
+     * glitch 1000 accepted). Span is now distinct
+     * level intervals covered, never summed repeats —
+     * in the tie span, the clean-tie self-consistent
+     * spans, the override agreeing span and aggregate
+     * (per-interval median delta), the candidate-slope
+     * target (per-interval median slope) and the
+     * level-fit excess (per interval range). (2) The
+     * median's tight pair only had to sit within 15%
+     * of it, so wide-spread votes 7500, 7500, 9600,
+     * 9800, 11000, 12000, 15000, 15000 supported the
+     * fake 11000 median with the 9600/9800 pair ~13%
+     * below it (sane 1500 null, glitch 2200 accepted):
+     * the pair must now sit tight to the median
+     * itself, within 5%.
+     *
+     * v0.4.25 fixes the round-9 drift variants of (1):
+     * distinct intervals alone still manufactured a
+     * span when the level drifted instead of bouncing
+     * on one interval — a glitch cluster 7500 at 50%
+     * -> 7650 at 51% -> 7350 at 49% -> 7500 at 50%
+     * covers distinct intervals 50 and 49 and beat
+     * sane flat repeats in a tie (sane 1500 null,
+     * glitch 3000 accepted), and a sane majority
+     * drifting 4500 at 60% -> 4550 at 61% -> 4450 at
+     * 59% -> 4500 at 60% met the override's 2%
+     * majority-slope requirement the same way (sane
+     * 1500 null, glitch 1000 accepted; counter-varying,
+     * 3-interval and discharge mirrors the same).
+     * Slope span is now only the distinct intervals
+     * of one contiguous monotonic run, capped by the
+     * net directional movement of the relevant
+     * samples — in the tie span and segment-slopes-to
+     * check, the clean-tie self-consistent spans and
+     * median-agreement check, and the override
+     * agreeing span. A monotonic up-2 run then fully
+     * undone nets to zero and counts for nothing, the
+     * same family. Genuine monotonic movement, the
+     * reset/jump-up net 1% segment and partial
+     * overlap ending net positive keep their span.
+     *
+     * v0.4.26 fixes the round-10 variants of that cap.
+     * (1) The net cap ran over every relevant sample,
+     * so a distant or interleaved same-cluster sample
+     * inflated it: a drifting glitch cluster plus a
+     * later 7800 at 52% won a tie, and an earlier
+     * majority 4350 at 58% before the witness let a
+     * drifting majority meet the override's 2%. Span
+     * is now one run inside one contiguous block of
+     * relevant samples, net of that block only.
+     * (2) A run joined segments across gaps and
+     * interleaves, so segments over noncontiguous
+     * intervals {50, 53} read as span 2 and flipped
+     * tie and override; adjacent segments join only
+     * with contiguous intervals and no forward jump.
+     * (3) Drift ending net +1 capped a recovery span
+     * of 2 to a decisive genuine-looking 1% on the
+     * low side and in the segment-slopes-to check; a
+     * run whose net is below its span now counts for
+     * nothing. Genuine monotonic 1%/2%, flat pause,
+     * partial overlap net +2 and the reset net 1%
+     * segment keep their span.
+     *
+     * v0.4.27 fixes the round-11 block-splitter bypass
+     * of (1): judging a run only inside its own block
+     * hid relevant samples in other blocks, so one
+     * interleaved sample from the other cluster split
+     * the block and a trough/drift recovery read as
+     * genuine slope (tie glitch 3000 / low 1000,
+     * override recovery glitch 1000, a split stuck
+     * drift blocking a genuine low 1% through
+     * segment-slopes-to, a run undone in another block
+     * still winning, discharge 4.0% (600 mAh)). A run
+     * now counts only for retained new territory over
+     * ALL relevant samples: how far its end goes past
+     * the prior relevant maximum (and its own start),
+     * minus the later undo below its end among later
+     * relevant samples, must reach its span. That is
+     * deliberately not the global net over relevant
+     * samples — a distant same-cluster sample after a
+     * drift (the round-10 hole) cannot inflate it,
+     * because the recovery still reaches no territory
+     * past the prior peak. Genuine monotonic movement
+     * retained in flat repeats in another block, a
+     * genuine majority slope past an earlier lower
+     * majority sample and the reset net 1% segment
+     * keep their span.
+     *
+     * v0.4.28 fixes the round-12 assignment and
+     * retained-credit holes. (1) The relevant set was
+     * the exact tight group (tie) or the 15% cluster
+     * (clean tie / override), so a prior/later sample
+     * derived 6-7% off its cluster — or 12500 against
+     * a 15000 target, 8790 against a 7500 majority,
+     * just outside 15% — was invisible to the retained
+     * cap and a recovery/undone run won (tie glitch
+     * 3000 / low 1000, segment-slopes-to blocking a
+     * genuine low, discharge 4.0% (600 mAh), override
+     * glitch 1000). Relevant samples and segment
+     * endpoints are now assigned to the nearest
+     * competing cluster centre in log space (geometric
+     * midpoint boundary), with no 5%/15% membership
+     * flip: a sample nearer this cluster than the
+     * competing one is this cluster's territory
+     * evidence, however far outside the tight group.
+     * (2) A genuine run split by an interleave, then a
+     * partial dip and recovery to its end, was
+     * destroyed by the later trough while the same
+     * dip+recover in one block stood. Retained
+     * territory is now credited when the dip never
+     * reaches the run start and the level recovers to
+     * the run end; a dip to the run start is a full
+     * undo and earns no credit even if it recovers
+     * again, split or in one block — oscillation
+     * stays honestly null, partial overlap stands.
+     *
+     * v0.4.29 fixes the round-13 midpoint flip of that
+     * assignment: a prior/later/peak sample derived just
+     * on the other side of the geometric midpoint (10200
+     * against 15000/7500, midpoint 10607; 6300/5950
+     * against 7500/5000, midpoint 6124) was assigned to
+     * the wrong side only, so its peak/trough never
+     * capped the recovery/undone run (tie glitch 3000 /
+     * low 1000, segment-slopes-to blocking a genuine
+     * low, override glitch 1000, discharge 4.0%
+     * (600 mAh), clean-tie glitch 3000, a band recovery
+     * sample destroying a genuine dip+recover, a band
+     * full undo reading as a partial dip). A sample
+     * within the tight 5% tolerance of the midpoint —
+     * the app's corroboration resolution, so its
+     * log-distance to the two centres differs by less
+     * than that resolution — and tight to neither
+     * centre is honestly ambiguous and assigned to
+     * both sides, capping both. Outside the band the
+     * nearer centre still owns the sample: a genuine
+     * run past a clearly other-side peak (9500 against
+     * 15000/7500, 7000 against 5000/7500) and the
+     * 14038/12500/8790 near-cluster cases keep their
+     * outcomes.
+     */
+    private fun robustReferenceMah(
+        samples: List<Sample>, charging: Boolean
+    ): Int? {
+        val own = samples.filter { it.charging == charging }
+            .sortedBy { it.t }
+        // Derived reference per own sample, keeping the sample
+        // index so candidate corroboration can tell a segment's
+        // own endpoints from an independent witness.
+        val derivedPairs = own.mapIndexedNotNull { i, smp ->
+            derivedCapacityMah(smp.chargeMah, smp.level)
+                ?.let { i to it }
+        }
+        val derived = derivedPairs.map { it.second }
+        if (derived.isEmpty()) return null
+        fun median(values: List<Int>): Int =
+            values.sorted()[values.size / 2]
+        fun close(a: Int, b: Int, percent: Int): Boolean =
+            a * 100 <= b * (100 + percent) &&
+                b * 100 <= a * (100 + percent)
+        // Nearest-cluster assignment (v0.4.28, midpoint
+        // ambiguity band v0.4.29): a derived value belongs
+        // to the competing cluster centre it is nearest
+        // in log space; the boundary is the geometric
+        // midpoint sqrt(centre * other), checked in exact
+        // integer arithmetic. No tight-group or 15%
+        // membership threshold, so a prior/later sample
+        // 6-7% off its cluster (or 12500 against 15000,
+        // 8790 against 7500) is still that cluster's
+        // relevant territory evidence. But the exact
+        // midpoint must not flip the assignment: a value
+        // within the tight 5% tolerance of the midpoint
+        // (value/midpoint in [1/1.05, 1.05], i.e.
+        // value^2/(centre*other) in [1/1.1025, 1.1025])
+        // is nearer one centre by less than the app's
+        // corroboration resolution, so unless it is tight
+        // to a centre itself it is honestly ambiguous and
+        // assigned to both sides, capping both. Outside
+        // the band the nearer centre owns the sample, so
+        // a genuine run past a clearly other-side peak
+        // still stands.
+        fun assignedTo(
+            value: Int, centre: Int, others: List<Int>
+        ): Boolean = others.all { other ->
+            if (other == centre) true
+            else {
+                val nearer = if (centre <= other)
+                    value.toLong() * value <=
+                        centre.toLong() * other
+                else value.toLong() * value >=
+                    centre.toLong() * other
+                val valueSq = value.toLong() * value
+                val midpointSq =
+                    centre.toLong() * other
+                val ambiguousBand =
+                    !close(value, centre, 5) &&
+                        !close(value, other, 5) &&
+                        10000L * valueSq <=
+                            11025L * midpointSq &&
+                        11025L * valueSq >=
+                            10000L * midpointSq
+                nearer || ambiguousBand
+            }
+        }
+        fun assignedIdx(
+            centre: Int, others: List<Int>
+        ): List<Int> = derivedPairs
+            .filter { assignedTo(it.second, centre, others) }
+            .map { it.first }
+        // Two samples disagreeing by more than the 15%
+        // cluster tolerance have no majority at all
+        // (v0.4.22; the old 25% threshold let 9000 vs 7500
+        // stand as a 9000 reference). Honestly null.
+        if (derived.size == 2 &&
+            !close(derived[0], derived[1], 15)
+        ) return null
+        val medianDerived = median(derived)
+        // Clean tie (v0.4.22): a far cluster (votes more
+        // than 15% from the median, agreeing with each
+        // other within 15%) at least matching the tight
+        // median cluster, the two clusters together
+        // holding most votes, means the upper median is
+        // an arbitrary pick between two clusters, not a
+        // consensus. Spread votes around a tight cluster
+        // of 2 (v0.4.21 hole 3) are not a tie — the
+        // median cluster is the only consensus there is,
+        // and the override guards below protect it.
+        val medianClusterCount = derived.count {
+            close(it, medianDerived, 15)
+        }
+        val farVotes = derived.filter {
+            !close(it, medianDerived, 15)
+        }
+        val farClusterCount = farVotes.maxOfOrNull { v ->
+            farVotes.count { close(it, v, 15) }
+        } ?: 0
+        // Tight clusters (v0.4.23): sorted votes split at
+        // gaps over 5% — a cluster whose votes corroborate
+        // each other tightly, unlike the loose 15% cluster
+        // above. Two equal tight clusters holding most
+        // votes are a tie at ANY separation: within 15%
+        // they used to merge into one loose cluster and
+        // the upper median arbitrarily picked the higher
+        // one (8400 x3 flat vs sane 7500 sloping: sane
+        // 1500 null, glitch 1680 accepted; exact-15% and
+        // two samples 12-15% apart the same). Slope
+        // evidence or honest null decides such a tie,
+        // with no threshold discontinuity at 15%.
+        val tightGroups = mutableListOf<MutableList<Int>>()
+        for (v in derived.sorted()) {
+            val last = tightGroups.lastOrNull()
+            if (last == null || v * 100 > last.last() * 105)
+                tightGroups += mutableListOf(v)
+            else last += v
+        }
+        val tightCounts = tightGroups.map { it.size }
+            .sortedDescending()
+        val equalTightTie = tightGroups.size >= 2 &&
+            tightCounts[0] == tightCounts[1] &&
+            (tightCounts[0] + tightCounts[1]) * 2 >
+                derived.size
+        val cleanTie = equalTightTie ||
+            (farClusterCount > 0 &&
+                farClusterCount >= medianClusterCount &&
+                (medianClusterCount + farClusterCount) * 2 >
+                    derived.size)
+        // Median support (v0.4.23, tightened v0.4.24):
+        // the median vote is a consensus only when a
+        // tight pair of votes sits tight to the median
+        // itself, within 5%. Wide-spread votes (7500,
+        // 7500, 9000, 10000, 11000, 12000, 15000, 15000)
+        // have tight pairs only far from the isolated
+        // upper median 11000, which nobody corroborates
+        // — sane 1500 read null and glitch 2200 was
+        // accepted against that fake consensus. The
+        // 9600/9800 variant corroborated each other ~13%
+        // below the median and passed the old 15% window
+        // (sane 1500 null, glitch 2200 accepted): a pair
+        // tight to each other but far from the median
+        // supports itself, not the median. Spread votes
+        // around a tight pair at the median (v0.4.21:
+        // 7500/7622) are supported and stand. A single
+        // vote is the only evidence there is and stands
+        // alone.
+        val medianTightSupport = derived.size == 1 ||
+            derived.indices.any { i ->
+                derived.indices.any { j ->
+                    j > i &&
+                        close(derived[i], derived[j], 5) &&
+                        close(derived[i], medianDerived, 5) &&
+                        close(derived[j], medianDerived, 5)
+                }
+            }
+        fun medianOrNull(): Int? =
+            if (medianTightSupport) medianDerived else null
+        // Segment slope candidates: value + endpoint
+        // indices + level movement.
+        val candidates = mutableListOf<IntArray>()
+        for (i in 0 until own.size - 1) {
+            val a = own[i]; val b = own[i + 1]
+            if (a.chargeMah == null || b.chargeMah == null) continue
+            val levelDelta = if (charging) b.level - a.level
+                else a.level - b.level
+            val delta = if (charging) b.chargeMah - a.chargeMah
+                else a.chargeMah - b.chargeMah
+            if (levelDelta >= 1 && delta > 0) {
+                (delta * 100 / levelDelta)
+                    .takeIf { it in 500..20000 }
+                    ?.let {
+                        candidates += intArrayOf(
+                            it, i, i + 1, levelDelta)
+                    }
+            }
+        }
+        if (candidates.isEmpty())
+            return if (cleanTie) null else medianOrNull()
+        // Distinct level intervals (v0.4.24): a segment
+        // covers the unit intervals between its endpoint
+        // levels (50% -> 52% covers 50 and 51). Slope
+        // span is never the sum over traversals —
+        // oscillating 50% -> 51% -> 50% -> 51% covers
+        // one interval, not a 2% span, however often it
+        // repeats. The candidate target uses distinct
+        // intervals, so repeats manufacture nothing.
+        fun segmentIntervals(c: IntArray): Set<Int> {
+            val a = own[c[1]].level
+            val b = own[c[2]].level
+            return (min(a, b) until max(a, b)).toSet()
+        }
+        // Monotonic-run span (v0.4.25, block rules
+        // v0.4.26, retained-territory cap v0.4.27):
+        // distinct intervals alone still let
+        // drift manufacture a span — 50% -> 51% -> 49%
+        // -> 50% covers the distinct intervals 50 and
+        // 49, and a recovery 48% -> 49% -> 50% after a
+        // drop is even a contiguous run, yet the
+        // movement nets to zero. Slope span is only
+        // the distinct intervals of one run inside one
+        // contiguous block of relevant samples
+        // (consecutive sample indices): a distant or
+        // interleaved same-cluster sample outside the
+        // block cannot inflate the net cap (drift plus
+        // a later 7800 at 52%, an earlier majority
+        // 4350 at 58% before the witness). Adjacent
+        // segments join one run only when their
+        // intervals are contiguous with the run so far
+        // and the next segment does not jump forward
+        // past the previous segment's end — segments
+        // over {50, 53}, across a level gap or across
+        // interleaved samples, are separate runs, never
+        // one span of 2. Flat pauses and partial
+        // overlap (dip inside the run range, ending
+        // net +2) still join. A run counts only when
+        // both its own net movement and its block's
+        // net movement reach its span and the block
+        // stays inside its net range: drift ending
+        // net +1 with a recovery span of 2 is not a
+        // genuine decisive 1% (low side or
+        // segment-slopes-to), and a monotonic up-2 run
+        // then undone counts for nothing. Genuine
+        // monotonic 1%/2%, pause, partial overlap net
+        // +2 and the reset/jump-up net 1% segment keep
+        // their span. Every span path below (tie,
+        // clean tie, override) uses this.
+        //
+        // Retained-territory cap (v0.4.27): the block
+        // rules alone are split by one interleaved
+        // sample from the other cluster, hiding prior
+        // drift/trough and later undo in other blocks —
+        // a recovery run in its own block then reads as
+        // genuine. So a run also counts only when its
+        // retained new territory over ALL relevant
+        // samples reaches its span: its end past the
+        // prior relevant maximum (and its own start,
+        // so an earlier lower sample cannot credit a
+        // jump into the run), minus the later undo
+        // below its end among later relevant samples.
+        // Not the global net over relevant samples: a
+        // distant same-cluster sample after a drift
+        // cannot inflate the cap, because the recovery
+        // reaches no territory past the prior peak.
+        // Retained territory below the span counts for
+        // nothing, never as a decisive smaller span.
+        fun monotonicSpan(
+            cs: Collection<IntArray>,
+            relevantIdx: Collection<Int>
+        ): Int {
+            if (cs.isEmpty()) return 0
+            fun pos(level: Int): Int =
+                if (charging) level else -level
+            // Contiguous blocks of relevant samples:
+            // maximal runs of consecutive indices.
+            val relevant = relevantIdx.toSet().ifEmpty {
+                cs.flatMap { listOf(it[1], it[2]) }.toSet()
+            }
+            val blockOf = mutableMapOf<Int, IntRange>()
+            var blockStart: Int? = null
+            var prevIdx: Int? = null
+            fun closeBlock() {
+                val start = blockStart ?: return
+                val range = start..prevIdx!!
+                for (i in range) blockOf[i] = range
+                blockStart = null
+            }
+            for (idx in relevant.sorted()) {
+                if (prevIdx == null || idx != prevIdx!! + 1) {
+                    closeBlock()
+                    blockStart = idx
+                }
+                prevIdx = idx
+            }
+            closeBlock()
+            // Group segments by their block; a segment
+            // whose endpoints are not in one relevant
+            // block is its own block.
+            val byBlock = mutableMapOf<IntRange,
+                MutableList<IntArray>>()
+            for (c in cs) {
+                val block = blockOf[c[1]]
+                    ?.takeIf { c[2] in it }
+                    ?: (c[1]..c[2])
+                byBlock.getOrPut(block) {
+                    mutableListOf()
+                } += c
+            }
+            var best = 0
+            for ((block, segs) in byBlock) {
+                val blockFirstPos = pos(own[block.first].level)
+                val blockLastPos = pos(own[block.last].level)
+                val blockNet = blockLastPos - blockFirstPos
+                // Drift excursion: the block leaves the
+                // range its net movement spans (overshoot
+                // then undo, undershoot then recovery).
+                val rangeLo = min(blockFirstPos, blockLastPos)
+                val rangeHi = max(blockFirstPos, blockLastPos)
+                val excursion = block.any {
+                    pos(own[it].level) !in rangeLo..rangeHi
+                }
+                if (excursion) continue
+                var runSegs = mutableListOf<IntArray>()
+                var runIntervals = mutableSetOf<Int>()
+                fun flushRun() {
+                    if (runSegs.isEmpty()) return
+                    val span = runIntervals.size
+                    val runStartIdx = runSegs.first()[1]
+                    val runEndIdx = runSegs.last()[2]
+                    val runStartPos =
+                        pos(own[runStartIdx].level)
+                    val runEndPos =
+                        pos(own[runEndIdx].level)
+                    val runNet = runEndPos - runStartPos
+                    // Retained new territory (v0.4.27,
+                    // dip+recover credit v0.4.28): prior
+                    // relevant samples in other blocks cap
+                    // the run at the territory past their
+                    // maximum. Later relevant samples undo
+                    // it by where they leave it: a partial
+                    // dip that never reaches the run start
+                    // and recovers to the run end retains
+                    // the territory (the split form of the
+                    // in-block partial overlap), a partial
+                    // dip left unrecovered retains only
+                    // what is left, and a dip to the run
+                    // start is a full undo earning no
+                    // credit even if the level recovers
+                    // again — oscillation, split or in
+                    // one block, is not slope evidence.
+                    val priorMaxPos = relevant
+                        .filter { it < runStartIdx }
+                        .maxOfOrNull { pos(own[it].level) }
+                    val basePos = max(runStartPos,
+                        priorMaxPos ?: runStartPos)
+                    val newTerritory = runEndPos - basePos
+                    val laterPositions = relevant
+                        .filter { it > runEndIdx }
+                        .sorted()
+                        .map { pos(own[it].level) }
+                    val laterTrough =
+                        laterPositions.minOrNull()
+                    var retained = when {
+                        laterTrough == null -> newTerritory
+                        laterTrough <= runStartPos ->
+                            min(newTerritory,
+                                laterTrough - basePos)
+                        else -> min(newTerritory,
+                            laterPositions.last() - basePos)
+                    }
+                    // Full undo inside the run itself
+                    // (v0.4.28): segments joined across a
+                    // return to the run start after first
+                    // reaching the run end are the same
+                    // oscillation as the split form, not
+                    // a partial overlap. A dip that stays
+                    // above the start still joins.
+                    val firstPeakIdx =
+                        (runStartIdx..runEndIdx)
+                            .firstOrNull {
+                                it in relevant &&
+                                    pos(own[it].level) >=
+                                        runEndPos
+                            }
+                    if (firstPeakIdx != null &&
+                        (firstPeakIdx..runEndIdx).any {
+                            it in relevant &&
+                                pos(own[it].level) <=
+                                    runStartPos
+                        }
+                    ) retained = min(retained, 0)
+                    if (span > best && runNet >= span &&
+                        blockNet >= span && retained >= span
+                    ) best = span
+                }
+                for (c in segs.sortedBy { it[1] }) {
+                    val intervals = segmentIntervals(c)
+                    val prev = runSegs.lastOrNull()
+                    val joins = prev != null &&
+                        pos(own[c[1]].level) <=
+                            pos(own[prev[2]].level) &&
+                        intervals.min() <=
+                            runIntervals.max() + 1 &&
+                        intervals.max() >=
+                            runIntervals.min() - 1
+                    if (!joins) {
+                        flushRun()
+                        runSegs = mutableListOf()
+                        runIntervals = mutableSetOf()
+                    }
+                    runSegs += c
+                    runIntervals += intervals
+                }
+                flushRun()
+            }
+            return best
+        }
+        // Candidate target from per-interval median
+        // slopes: one vote per distinct interval, so
+        // re-traversing a stuck interval cannot outvote
+        // genuine segments over other intervals.
+        val intervalSlopes =
+            mutableMapOf<Int, MutableList<Int>>()
+        for (c in candidates)
+            for (interval in segmentIntervals(c))
+                intervalSlopes.getOrPut(interval) {
+                    mutableListOf()
+                } += c[0]
+        val target = median(
+            intervalSlopes.values.map { median(it) }
+        )
+        val picked = derived.minByOrNull {
+            kotlin.math.abs(
+                kotlin.math.ln(it.toDouble() / target)
+            )
+        } ?: return medianOrNull()
+        // Equal tight-cluster tie (v0.4.23): two tight
+        // clusters of equal size holding most votes, at
+        // any separation. Self-consistent slope span per
+        // cluster (segments sloping to the cluster value
+        // with both endpoints in the cluster) is the only
+        // evidence that can break the tie. Both clusters
+        // sloping — glitch 15000 over 2% against sane
+        // 7500 over 1%, any span difference — is evidence
+        // for neither: honestly null both, where the old
+        // span contest picked the wider span. One cluster
+        // sloping over at least 2% against flat repeats
+        // picks that cluster. A 1% slope on the low side
+        // overturns the arbitrary upper median unless the
+        // high cluster's own segment slopes to the low
+        // value (the v0.4.19 stuck segment: the high
+        // cluster is the sane majority and stands); a 1%
+        // slope on the high side only confirms the
+        // arbitrary upper median and is honestly null
+        // (v0.4.21 above tie). No slope at all is null,
+        // except the high cluster sloping to the low
+        // candidate with no low slope of its own (stale
+        // pair against a low-level majority), where the
+        // median cluster stands.
+        if (equalTightTie) {
+            val derivedByIdx = derivedPairs.toMap()
+            val sides = tightGroups
+                .sortedWith(
+                    compareByDescending<List<Int>> { it.size }
+                        .thenByDescending { median(it) }
+                )
+                .take(2)
+                .sortedBy { median(it) }
+            val low = sides[0]; val high = sides[1]
+            // Relevant set and segment endpoints by
+            // nearest-cluster assignment (v0.4.28), not
+            // exact tight-group membership: a prior/later
+            // sample 6-7% off the cluster is still nearer
+            // it than the other cluster, so its peak /
+            // trough caps the run.
+            fun groupIdx(group: List<Int>): List<Int> =
+                assignedIdx(
+                    median(group),
+                    listOf(median(
+                        if (group === low) high else low))
+                )
+            fun slopeSpan(group: List<Int>): Int =
+                monotonicSpan(
+                    candidates.filter { c ->
+                        val da = derivedByIdx[c[1]]
+                        val db = derivedByIdx[c[2]]
+                        val other = median(
+                            if (group === low) high else low)
+                        da != null && db != null &&
+                            assignedTo(
+                                da, median(group),
+                                listOf(other)) &&
+                            assignedTo(
+                                db, median(group),
+                                listOf(other)) &&
+                            close(c[0], median(group), 15)
+                    },
+                    groupIdx(group)
+                )
+            // A segment sloping to the other cluster is
+            // slope evidence only as a monotonic run
+            // with net directional movement (v0.4.25):
+            // a drifting cluster whose stuck segments
+            // slope to the low value but net to zero
+            // corroborates nothing.
+            fun segmentSlopesTo(
+                from: List<Int>, to: List<Int>
+            ): Boolean = monotonicSpan(
+                candidates.filter { c ->
+                    val da = derivedByIdx[c[1]]
+                    val db = derivedByIdx[c[2]]
+                    da != null && db != null &&
+                        assignedTo(
+                            da, median(from),
+                            listOf(median(to))) &&
+                        assignedTo(
+                            db, median(from),
+                            listOf(median(to))) &&
+                        close(c[0], median(to), 15)
+                },
+                groupIdx(from)
+            ) >= 1
+            val lowSpan = slopeSpan(low)
+            val highSpan = slopeSpan(high)
+            val highReference =
+                if (medianDerived in high) medianDerived
+                else median(high)
+            return when {
+                lowSpan > 0 && highSpan > 0 -> null
+                lowSpan >= 2 -> median(low)
+                highSpan >= 2 -> median(high)
+                lowSpan == 1 &&
+                    !segmentSlopesTo(high, low) ->
+                    median(low)
+                lowSpan == 1 -> highReference
+                highSpan == 1 -> null
+                segmentSlopesTo(high, low) -> highReference
+                else -> null
+            }
+        }
+        // Clean tie (v0.4.22): no majority, so slope
+        // evidence decides, not the arbitrary upper
+        // median. Self-consistent slope segments (slope
+        // and both endpoint derived values agreeing
+        // within 15%) for the candidate side moving at
+        // least 2% of level and outmoving the opposing
+        // side's self-consistent slope pick that side —
+        // flat glitch repeats tying a sane cluster that
+        // slopes to its own derived value. One stuck/jump
+        // segment in an offset cluster is not slope
+        // evidence for its slope value. With only weak
+        // slope evidence, a below-median candidate cannot
+        // flip the median (v0.4.19 stuck-trio tie; stale
+        // pair against a low-level majority), unless the
+        // candidate side alone slopes self-consistently
+        // and the median cluster has no agreeing segment
+        // of its own. A candidate at/above the median in
+        // a tie is honestly null (v0.4.21 above tie;
+        // 20-25% tie whose jump segment slopes to the
+        // glitch cluster).
+        if (cleanTie) {
+            val derivedByIdx = derivedPairs.toMap()
+            // Monotonic-run spans (v0.4.25, distinct
+            // intervals v0.4.24): oscillation or drift
+            // over distinct intervals is never a
+            // manufactured 2% span on either side.
+            // Relevant sets and segment endpoints by
+            // nearest-cluster assignment (v0.4.28), not
+            // the 15% cluster: a prior/later 12500
+            // against a 15000 target is nearer the target
+            // than the opposing 7500 cluster, so its peak
+            // / trough caps the run with no flip at the
+            // 15% boundary. The opposing centre is the
+            // median vote outside the target's 15%
+            // cluster — the median vote itself may be
+            // the near sample (12500), which must not
+            // become its own competing centre.
+            val opposingVotes = derived.filter {
+                !close(it, target, 15)
+            }
+            val opposingCentre =
+                if (opposingVotes.isEmpty()) medianDerived
+                else median(opposingVotes)
+            // The median centre competes with the
+            // opposing centre only when they are not the
+            // same cluster.
+            val medianOthers =
+                if (close(medianDerived, opposingCentre, 15))
+                    listOf(target)
+                else listOf(target, opposingCentre)
+            val agreeSegments = mutableListOf<IntArray>()
+            val opposeSegments = mutableListOf<IntArray>()
+            val medianAgreeSegments =
+                mutableListOf<IntArray>()
+            for (c in candidates) {
+                val da = derivedByIdx[c[1]]
+                val db = derivedByIdx[c[2]]
+                if (da == null || db == null) continue
+                if (close(c[0], target, 15) &&
+                    assignedTo(
+                        da, target, listOf(opposingCentre)) &&
+                    assignedTo(
+                        db, target, listOf(opposingCentre))
+                ) agreeSegments += c
+                else if (!close(c[0], target, 15) &&
+                    assignedTo(da, c[0],
+                        if (close(c[0], opposingCentre, 15))
+                            listOf(target)
+                        else listOf(target, opposingCentre)) &&
+                    assignedTo(db, c[0],
+                        if (close(c[0], opposingCentre, 15))
+                            listOf(target)
+                        else listOf(target, opposingCentre))
+                ) opposeSegments += c
+                if (close(c[0], target, 15) &&
+                    assignedTo(da, medianDerived,
+                        medianOthers) &&
+                    assignedTo(db, medianDerived,
+                        medianOthers)
+                ) medianAgreeSegments += c
+            }
+            val selfAgree = monotonicSpan(
+                agreeSegments,
+                assignedIdx(target, listOf(opposingCentre))
+            )
+            val opposeCentre =
+                if (opposeSegments.isEmpty()) null
+                else median(opposeSegments.map { c -> c[0] })
+            val selfOppose = monotonicSpan(
+                opposeSegments,
+                if (opposeCentre == null) emptyList()
+                else assignedIdx(
+                    opposeCentre,
+                    if (close(
+                            opposeCentre, opposingCentre, 15)
+                    ) listOf(target)
+                    else listOf(target, opposingCentre)
+                ) + opposeSegments.flatMap {
+                    listOf(it[1], it[2])
+                }
+            )
+            // A median-cluster segment sloping to the
+            // candidate blocks the below-median pick
+            // only with net directional movement
+            // (v0.4.25): drift segments netting to zero
+            // are not agreement.
+            val medianSegmentAgrees = monotonicSpan(
+                medianAgreeSegments,
+                assignedIdx(medianDerived, medianOthers)
+            ) >= 1
+            val sideVotes = derived.filter {
+                close(it, target, 15)
+            }
+            // Both sides sloping self-consistently is
+            // evidence for neither (v0.4.23), whatever
+            // the span difference.
+            if (selfAgree > 0 && selfOppose > 0) return null
+            if (selfAgree >= 2 && selfAgree > selfOppose &&
+                sideVotes.isNotEmpty()
+            ) return median(sideVotes)
+            if (picked < medianDerived &&
+                !close(picked, medianDerived, 15)
+            ) {
+                return if (selfAgree >= 1 &&
+                    !medianSegmentAgrees &&
+                    sideVotes.isNotEmpty()
+                ) median(sideVotes) else medianOrNull()
+            }
+            return null
+        }
+        // Candidate agrees with the median vote: no
+        // override, nothing to guard — and the reference
+        // is the median vote itself, not the picked
+        // minority witness closest to the slope (v0.4.22:
+        // picked 6520 within 15% of a ~7483 majority
+        // flipped sane/glitch gains).
+        if (close(picked, medianDerived, 15))
+            return medianOrNull()
+        // Ambiguous band (v0.4.22): an override candidate
+        // only 15-25% from the median is small-offset or
+        // stuck/jump-segment evidence, not a clear counter
+        // reset/jump-up (those offsets are far: 7500 vs
+        // 5063/11201). The majority wins.
+        if (close(picked, medianDerived, 25))
+            return medianOrNull()
+        val agreeing = candidates.filter { close(it[0], target, 15) }
+        val endpointIdx = agreeing.flatMap { listOf(it[1], it[2]) }
+            .toSet()
+        val targetIdx = derivedPairs
+            .filter { close(it.second, target, 15) }
+            .map { it.first }.toSet()
+        // Direction (v0.4.19): a candidate below the median
+        // backed by 3+ candidate-valued samples is the
+        // stuck-counter/glitch-trio shape — it must not beat
+        // the derived majority. Below-median override stays
+        // possible only for the lone-witness counter jump-up
+        // shape (3750 at 50%, then 5750/5825 derived ~11200,
+        // slope 7500; v0.4.14), and only when the majority
+        // counters physically fit inside the candidate:
+        // remaining charge cannot exceed full capacity, so
+        // a 4500 mAh majority counter kills a 2500 candidate
+        // however the stuck segments slope.
+        if (picked < medianDerived && targetIdx.size >= 3)
+            return medianOrNull()
+        val majorityCounterExceeds = derivedPairs.any {
+            (idx, value) ->
+            close(value, medianDerived, 15) &&
+                (own[idx].chargeMah ?: 0) > picked
+        }
+        if (majorityCounterExceeds) return medianOrNull()
+        // Corroboration (v0.4.19, adjacency v0.4.22): the
+        // witness must be independent — not an endpoint,
+        // and not part of the same contiguous
+        // candidate-valued cluster as a candidate segment
+        // (a duplicate glitch-trio sample corroborates
+        // nothing; the lone pre-reset sample does) — and
+        // it must sit next to the majority cluster in
+        // derived order with a continuous level, within
+        // 1%. A counter reset/jump-up happens between
+        // neighbouring samples (80 -> 79, 50 -> 51); a
+        // stale witness far from the cluster (1250 at 50%
+        // against a 20-21% majority sloping to 2500) is
+        // not evidence about this cluster at all.
+        fun sameCandidateRun(a: Int, b: Int): Boolean {
+            if (a !in targetIdx || b !in targetIdx) return false
+            return (min(a, b)..max(a, b)).all { it in targetIdx }
+        }
+        val majorityIdx = derivedPairs
+            .filter { close(it.second, medianDerived, 15) }
+            .map { it.first }.toSet()
+        val majorityPositions = derivedPairs.indices.filter {
+            derivedPairs[it].first in majorityIdx
+        }
+        val corroborated = derivedPairs.withIndex()
+            .any { (pos, pair) ->
+                val (idx, value) = pair
+                idx !in endpointIdx &&
+                    close(value, target, 15) &&
+                    endpointIdx.none {
+                        sameCandidateRun(idx, it)
+                    } &&
+                    majorityPositions.any { mp ->
+                        kotlin.math.abs(mp - pos) == 1 &&
+                            kotlin.math.abs(
+                                own[idx].level -
+                                    own[derivedPairs[mp].first]
+                                        .level
+                            ) <= 1
+                    }
+            }
+        // Progression witness (v0.4.22): level-adjacent
+        // to the majority cluster in the direction of
+        // travel (80 -> 79 discharge, 50 -> 51 charging),
+        // the counter reset/jump-up shape. Only then do
+        // flat duplicates of the offset majority count
+        // once toward the 2%-slope threshold below —
+        // distinct evidence is what that threshold
+        // measures.
+        val step = if (charging) 1 else -1
+        val progressionWitness = derivedPairs.withIndex()
+            .any { (pos, pair) ->
+                val (idx, value) = pair
+                idx !in endpointIdx &&
+                    close(value, target, 15) &&
+                    endpointIdx.none {
+                        sameCandidateRun(idx, it)
+                    } &&
+                    majorityPositions.any { mp ->
+                        kotlin.math.abs(mp - pos) == 1 &&
+                            own[idx].level ==
+                                own[derivedPairs[mp].first]
+                                    .level +
+                                (if (pos < mp) -step else step)
+                    }
+            }
+        // Discontinuity witness (v0.4.23): the witness
+        // sits next to the offset cluster in sample order
+        // and the segment between them is a counter
+        // discontinuity — counter movement far beyond the
+        // level movement at the candidate capacity, in
+        // the direction of travel, at any level gap. A
+        // same-level witness (5925 at 79% -> 4000 at 79%)
+        // and a gap-2 witness (6075 at 81% -> 4000 at
+        // 79%) are the same reset as the level-adjacent
+        // one, and a duplicated last sample must not
+        // break it (1.48%/3.48% instead of 1.0%/3.0%).
+        // The distinguishing guard against the v0.4.20
+        // single-witness stuck shape is the offset size:
+        // the discontinuity excess over the level-expected
+        // movement, as % of the candidate capacity, is
+        // the offset cluster's implied-level error. A
+        // reset/jump-up offset sits within 28 points of
+        // the stated level (4000 mAh at 79% against a
+        // 7500 candidate implies 53%, 26 points off);
+        // the stuck candidate's majority counters sit
+        // 30 points off (4500 mAh at 60% against a 5000
+        // candidate implies 90%), and a stale witness
+        // segment moves the counter the wrong way or far
+        // beyond that. Only a discontinuity witness
+        // inside the offset bound corroborates at a
+        // level gap and earns the duplicate discount.
+        val discontinuityWitness = derivedPairs.withIndex()
+            .any { (pos, pair) ->
+                val (idx, value) = pair
+                idx !in endpointIdx &&
+                    close(value, target, 15) &&
+                    endpointIdx.none {
+                        sameCandidateRun(idx, it)
+                    } &&
+                    majorityPositions.any { mp ->
+                        if (kotlin.math.abs(mp - pos) != 1)
+                            return@any false
+                        val majIdx = derivedPairs[mp].first
+                        val a = own[min(idx, majIdx)]
+                        val b = own[max(idx, majIdx)]
+                        if (a.chargeMah == null ||
+                            b.chargeMah == null
+                        ) return@any false
+                        val levelDelta = if (charging)
+                            b.level - a.level
+                        else a.level - b.level
+                        val delta = if (charging)
+                            b.chargeMah - a.chargeMah
+                        else a.chargeMah - b.chargeMah
+                        val excess = delta -
+                            levelDelta * picked / 100f
+                        levelDelta >= 0 && delta > 0 &&
+                            delta * 100f / picked >
+                                levelDelta + 3f &&
+                            excess * 100f / picked <= 28f
+                    }
+            }
+        if (!corroborated && !discontinuityWitness)
+            return medianOrNull()
+        val majorityCount = medianClusterCount
+        // Spread sane votes (v0.4.21): the 2% requirement
+        // counts every derived vote disagreeing with the
+        // candidate, not just the tight median cluster —
+        // spread votes around a tight cluster of 2 are
+        // still five sane votes against the candidate.
+        // And when spread non-candidate votes at least
+        // match the tight cluster, the candidate has no
+        // consistent offset majority to override with.
+        val nonCandidateCount = derived.count {
+            !close(it, target, 15)
+        }
+        if (nonCandidateCount >= 3 &&
+            nonCandidateCount - majorityCount >= majorityCount
+        ) return medianOrNull()
+        // Distinct non-candidate evidence (v0.4.22, witness
+        // shapes v0.4.23): with a progression or
+        // discontinuity witness, flat duplicates of the
+        // offset majority count once toward the 2%-slope
+        // threshold, so any number of duplicates of the
+        // reset/jump-up last sample keeps the distinct
+        // majority at 2. Without one, persistence counts
+        // in full (v0.4.20 single witness).
+        val effectiveNonCandidateCount =
+            if (progressionWitness ||
+                discontinuityWitness
+            ) derivedPairs
+                .filter { !close(it.second, target, 15) }
+                .map {
+                    own[it.first].level to
+                        own[it.first].chargeMah
+                }
+                .distinct().size
+            else nonCandidateCount
+        if (majorityCount >= 2 || nonCandidateCount >= 3) {
+            // Majority-own-slope consistency (v0.4.19): the
+            // median cluster's aggregate slope over ALL its
+            // level moves must be the candidate, not one
+            // stuck/jump segment while other majority
+            // segments slope elsewhere. Applies to a tie
+            // cluster too, not only a strict majority. The
+            // 2% requirement is keyed on the majority size
+            // (v0.4.20), not on candidate backing: a majority
+            // of 3+ must slope to the candidate over at
+            // least 2% of level movement — a single stuck/
+            // jump segment cannot outvote it just because
+            // only a glitch pair or one witness corroborates
+            // the candidate. A majority of 2 (counter reset
+            // / jump-up) may still override on 1%. The count
+            // is non-candidate votes (v0.4.21 spread sane
+            // votes included), distinct-only with a
+            // progression witness (v0.4.22). The aggregate
+            // is distinct-interval based (v0.4.24): one
+            // interval's delta however often it repeats,
+            // so repeats cannot weight the aggregate. The
+            // agreeing span is a contiguous monotonic run
+            // capped by the majority's net directional
+            // movement (v0.4.25): oscillating over one
+            // stuck interval, drifting over distinct
+            // intervals (60% -> 61% -> 59% -> 60%), a
+            // recovery run after a drop, and a monotonic
+            // up-2 run then fully undone all net to zero
+            // or one interval and cannot meet the 2%
+            // requirement.
+            val derivedByIdx = derivedPairs.toMap()
+            val intervalDeltas =
+                mutableMapOf<Int, MutableList<Float>>()
+            val agreeingSegments =
+                mutableListOf<IntArray>()
+            for (i in 0 until own.size - 1) {
+                val da = derivedByIdx[i]
+                val db = derivedByIdx[i + 1]
+                if (da == null || db == null) continue
+                // Aggregate consistency stays on the exact
+                // 15% majority cluster; the agreeing span's
+                // endpoints and relevant set use nearest
+                // assignment (v0.4.28) so a majority peak
+                // derived 8790 against a 7500 majority
+                // still caps a recovery run, with no flip
+                // at the 15% boundary.
+                val exactMajority =
+                    close(da, medianDerived, 15) &&
+                        close(db, medianDerived, 15)
+                val assignedMajority =
+                    assignedTo(
+                        da, medianDerived, listOf(target)) &&
+                        assignedTo(
+                            db, medianDerived, listOf(target))
+                if (!exactMajority && !assignedMajority)
+                    continue
+                val a = own[i]; val b = own[i + 1]
+                if (a.chargeMah == null || b.chargeMah == null)
+                    continue
+                val levelDelta = if (charging) b.level - a.level
+                    else a.level - b.level
+                if (levelDelta < 1) continue
+                val delta = if (charging)
+                    b.chargeMah - a.chargeMah
+                else a.chargeMah - b.chargeMah
+                if (exactMajority) {
+                    val intervals =
+                        (min(a.level, b.level) until
+                            max(a.level, b.level)).toSet()
+                    for (interval in intervals)
+                        intervalDeltas.getOrPut(interval) {
+                            mutableListOf()
+                        } += delta.toFloat() / levelDelta
+                }
+                if (assignedMajority && delta > 0 && close(
+                        delta * 100 / levelDelta, target, 15)
+                ) agreeingSegments += intArrayOf(
+                    delta * 100 / levelDelta, i, i + 1,
+                    levelDelta
+                )
+            }
+            val agreeingLevel = monotonicSpan(
+                agreeingSegments,
+                assignedIdx(medianDerived, listOf(target))
+            )
+            val aggregate = if (intervalDeltas.isNotEmpty())
+                intervalDeltas.values.map { deltas ->
+                    deltas.sorted()[deltas.size / 2]
+                }.average().toFloat() * 100f else 0f
+            if (agreeingLevel == 0 ||
+                aggregate !in 500f..20000f ||
+                !close(aggregate.roundToInt(), target, 15) ||
+                (effectiveNonCandidateCount >= 3 &&
+                    agreeingLevel < 2)
+            ) return medianOrNull()
+        }
+        // Level fit: segment counter-implied % against the
+        // level movement, allowing +-1% level coarseness.
+        // Wrong-direction and both-references-glitch segments
+        // are offset breaks, evidence for neither side.
+        // Excess counts once per distinct interval range
+        // (v0.4.24, per-range median): re-traversing the
+        // same interval by oscillation cannot manufacture
+        // level-fit evidence for either reference.
+        fun levelExcess(reference: Int): Float {
+            val excessByRange =
+                mutableMapOf<Pair<Int, Int>, MutableList<Float>>()
+            for (i in 0 until own.size - 1) {
+                val a = own[i]; val b = own[i + 1]
+                if (a.chargeMah == null || b.chargeMah == null)
+                    continue
+                val levelDelta = if (charging) b.level - a.level
+                    else a.level - b.level
+                val delta = if (charging) b.chargeMah - a.chargeMah
+                    else a.chargeMah - b.chargeMah
+                if (delta < 0) continue
+                val implied = delta * 100f / reference
+                val other = delta * 100f /
+                    (if (reference == picked) medianDerived
+                    else picked)
+                val expected = max(levelDelta, 0).toFloat()
+                if (implied > expected + 3f &&
+                    other > expected + 3f
+                ) continue
+                val range = min(a.level, b.level) to
+                    max(a.level, b.level)
+                excessByRange.getOrPut(range) {
+                    mutableListOf()
+                } += max(
+                    0f,
+                    kotlin.math.abs(implied - expected) - 1f
+                )
+            }
+            return excessByRange.values.sumOf { excesses ->
+                excesses.sorted()[excesses.size / 2].toDouble()
+            }.toFloat()
+        }
+        return if (levelExcess(picked) <=
+            levelExcess(medianDerived) + 0.5f
+        ) picked else medianOrNull()
+    }
+
+    /** Guarded fractional % drop from a counter drop, or null = fall back. */
+    fun guardedCounterDropPct(
+        counterDropMah: Int, levelDrop: Int, capacityMah: Int
+    ): Float? {
+        if (capacityMah !in 500..20000) return null
+        if (counterDropMah !in 0..capacityMah) return null
+        if (isCounterGlitch(counterDropMah.toFloat(), levelDrop, capacityMah))
+            return null
+        return counterDropMah * 100f / capacityMah
+    }
+
     private fun counterDropPct(
         a: Sample, b: Sample, capacityMah: Int, levelDrop: Int
     ): Float? {
-        if (capacityMah !in 500..20000) return null
         val am = a.chargeMah ?: return null
         val bm = b.chargeMah ?: return null
-        val mahDrop = am - bm
-        if (mahDrop !in 0..capacityMah) return null
-        val pct = mahDrop * 100f / capacityMah
-        return if (pct <= levelDrop + 3f) pct else null
+        return guardedCounterDropPct(am - bm, levelDrop, capacityMah)
     }
 
     fun drainStats(samples: List<Sample>, capacityMah: Int = 0): DrainStats {
@@ -77,7 +1456,12 @@ object Logic {
         for (i in 0 until sorted.size - 1) {
             val a = sorted[i]; val b = sorted[i + 1]
             val dt = b.t - a.t
-            if (dt <= 0 || dt > 30 * 60 * 1000L) continue
+            // Segments up to 2h count (v0.4.30): discarding >30m
+            // segments while periodStats split them left Active
+            // drain on "Measuring" beside a real Screen on split
+            // (2026-12-28 screenshot: Screen on 30m 2.9%, Active
+            // Measuring, Idle 8.1%/h). Longer gaps are unobserved.
+            if (dt <= 0 || dt > 2 * 60 * 60 * 1000L) continue
             if (a.charging || b.charging) continue
             val levelDrop = a.level - b.level
             if (levelDrop < 0) continue
@@ -86,13 +1470,18 @@ object Logic {
             // "learning…" for hours (v0.3.3 phone bug).
             val counterDropPct = counterDropPct(a, b, capacityMah, levelDrop)
             val drop = counterDropPct ?: levelDrop.toFloat()
-            val hours = dt / 3600000f
             totalDrop += levelDrop; totalDropPct += drop
-            if (a.screenOn) {
-                activeDrop += drop; activeHours += hours; screenOnMs += dt
-            } else {
-                idleDrop += drop; idleHours += hours
-            }
+            // Same fraction as periodStats: screen-on time in a
+            // long segment caps at 30m, the rest is screen-off,
+            // and the drop splits by that same fraction so the
+            // drain line and the screen split never disagree.
+            val onMs = if (a.screenOn) min(dt, 30 * 60 * 1000L) else 0L
+            val onFrac = onMs.toFloat() / dt
+            activeDrop += drop * onFrac
+            activeHours += onMs / 3600000f
+            screenOnMs += onMs
+            idleDrop += drop * (1f - onFrac)
+            idleHours += (dt - onMs) / 3600000f
         }
         fun rate(drop: Float, hours: Float): Float? = when {
             hours >= 0.05f -> drop / hours
@@ -101,9 +1490,49 @@ object Logic {
         }
         val active = rate(activeDrop, activeHours)
         val idle = rate(idleDrop, idleHours)
-        val estSot = if (totalDropPct >= 1f && screenOnMs > 0)
-            (screenOnMs * 100.0 / totalDropPct).toLong() else null
+        // Est. total SOT from the ACTIVE drop only (v0.4.12): mixing
+        // idle drop into the denominator halved the estimate on a
+        // day with long screen-off time.
+        val estSot = if (activeDrop >= 1f && screenOnMs > 0)
+            (screenOnMs * 100.0 / activeDrop).toLong() else null
         return DrainStats(active, idle, screenOnMs, totalDrop, estSot)
+    }
+
+    /** Notification must never sit older than this (v0.4.30). */
+    const val NOTIF_MAX_STALE_MS = 15 * 60 * 1000L
+
+    /**
+     * Screen-off refresh gate (v0.4.30). "Don't update when
+     * screen is off" used to skip every refresh while dark, so
+     * the lockscreen showed an 80-minute-old notification
+     * (2026-12-28 screenshot, 2:50 PM data at 4:10 PM). The
+     * setting still saves battery for same-level ticks, but a
+     * plug flip, a level change, or 15 minutes of age always
+     * refreshes — lockscreen data is never silently stale.
+     */
+    fun shouldRefreshNotification(
+        screenOn: Boolean, noUpdateScreenOff: Boolean,
+        plugFlip: Boolean, levelChanged: Boolean, ageMs: Long
+    ): Boolean {
+        if (screenOn || !noUpdateScreenOff) return true
+        if (plugFlip || levelChanged) return true
+        return ageMs >= NOTIF_MAX_STALE_MS
+    }
+
+    /**
+     * Period-split drain fallback %/h (v0.4.30): when segment
+     * drain has too little observed time, the period screen
+     * split itself (30m, 2.9% in the screenshot) gives an
+     * honest estimated rate instead of "Measuring" forever.
+     * Needs 5m+ on that side and a real percent.
+     */
+    fun periodDrainFallback(period: PeriodStats, screenOn: Boolean): Float? {
+        val ms = if (screenOn) period.screenOnMs else period.screenOffMs
+        val pct = if (screenOn) period.screenOnPercent
+            else period.screenOffPercent
+        if (pct == null || pct <= 0f || ms < 5 * 60 * 1000L) return null
+        val rate = pct * 3600000f / ms
+        return rate.takeIf { it.isFinite() && it in 0.01f..100f }
     }
 
     /**
@@ -306,18 +1735,19 @@ object Logic {
         return if (low.size >= 3) sane else sane - low.toSet()
     }
 
-    /** Health estimate from qualifying sessions. Returns (estimated mAh, qualifying count). */
-    fun estimatedCapacity(sessions: List<Session>, designMah: Int = 0): Pair<Float?, Int> {
-        val caps = healthSessions(sessions, designMah)
-            .mapNotNull { it.estimatedCapacityMah }
-        if (caps.isEmpty()) return null to 0
-        // Median resists one bad session skewing the estimate.
-        val sorted = caps.sorted()
-        val median = if (sorted.size % 2 == 1) sorted[sorted.size / 2]
-        else (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2f
-        return median to caps.size
+    /**
+     * Health estimate from all sources (charging sessions, discharge
+     * runs, full-charge counter). Returns (estimated mAh, source count).
+     * A single source never sets health (v0.4.9): estimated is null
+     * until at least 2 sources agree through the suspect/bounds filter.
+     */
+    fun estimatedCapacity(
+        sessions: List<Session>, designMah: Int = 0,
+        samples: List<Sample> = emptyList()
+    ): Pair<Float?, Int> {
+        val est = healthEstimate(sessions, designMah, samples)
+        return est.estimatedMah to est.sourceCount
     }
-
 
     /**
      * Best mAh for a finished charging session (v0.3.4). Integrated current
@@ -325,17 +1755,28 @@ object Logic {
      * Learning), so prefer charge-counter evidence: the direct plug->unplug
      * counter delta, and history-sample counter deltas inside the session
      * window scaled by the level coverage of those samples. Candidates whose
-     * implied capacity is absurd (>130% of design) are rejected; among the
-     * rest the one implying a capacity closest to design wins. Falls back
-     * to the integrated estimate only when no counter evidence exists.
+     * implied capacity is absurd (outside 30-130% of design) are rejected.
+     * Priority (v0.4.12): direct plug->unplug counter delta (full
+     * coverage) first, then scaled partial coverage, then raw partial
+     * delta. Never "closest to design": that heuristic pushes every
+     * degraded battery's health toward 100%. Falls back to the
+     * integrated estimate only when no counter evidence exists.
      */
     fun sessionChargeMah(
         startMs: Long, endMs: Long, gainedPercent: Int, designMah: Int,
         directCounterDeltaMah: Float, integratedMah: Float,
         samples: List<Sample>
     ): Float {
-        val candidates = mutableListOf<Float>()
-        if (directCounterDeltaMah > 0f) candidates += directCounterDeltaMah
+        var directCandidate: Float? = null
+        var scaledCandidate: Float? = null
+        var rawCandidate: Float? = null
+        // Shared glitch guard (v0.4.11): a counter reset between plug
+        // and unplug must not become the session charge.
+        if (directCounterDeltaMah > 0f &&
+            (designMah !in 500..20000 ||
+                !isCounterGlitch(
+                    directCounterDeltaMah, gainedPercent, designMah))
+        ) directCandidate = directCounterDeltaMah
         val win = samples.filter {
             it.chargeMah != null && it.t in (startMs - 30 * 60 * 1000L)..(endMs + 30 * 60 * 1000L)
         }.sortedBy { it.t }
@@ -343,37 +1784,67 @@ object Logic {
             val first = win.first(); val last = win.last()
             val levelDelta = last.level - first.level
             var posDelta = 0
+            var posLevelDelta = 0
             for (i in 0 until win.size - 1) {
                 val d = win[i + 1].chargeMah!! - win[i].chargeMah!!
-                if (d > 0) posDelta += d
+                val segLevel = win[i + 1].level - win[i].level
+                // Drop glitch segments (shared guard); the scaled
+                // candidate then uses only the sane level coverage.
+                if (d > 0 && (designMah !in 500..20000 ||
+                        !isCounterGlitch(d.toFloat(), segLevel, designMah))
+                ) {
+                    posDelta += d
+                    if (segLevel > 0) posLevelDelta += segLevel
+                }
             }
             if (posDelta > 0) {
-                candidates += posDelta.toFloat()
+                rawCandidate = posDelta.toFloat()
                 // Scale partial coverage up to the full session gain.
-                if (gainedPercent > 0 && levelDelta in 5 until gainedPercent) {
-                    candidates += posDelta * gainedPercent.toFloat() / levelDelta
+                val coverage = if (posLevelDelta > 0) posLevelDelta
+                    else levelDelta
+                if (gainedPercent > 0 && coverage in 5 until gainedPercent) {
+                    scaledCandidate =
+                        posDelta * gainedPercent.toFloat() / coverage
                 }
             }
         }
-        val sane = candidates.filter { c ->
+        fun sane(c: Float?): Float? = c?.takeIf {
             // Implied capacity must sit in 30%..130% of design: sparse
             // samples can also UNDERcount (e.g. 140 mAh for a 40% gain),
             // which must not beat a sane integrated estimate.
-            c in 1f..30000f && (gainedPercent < 5 || designMah <= 0 ||
-                c * 100f / gainedPercent in designMah * 0.3f..designMah * 1.3f)
+            // Under 5% gain the level is coarse, so allow +-1% of
+            // real gain (v0.4.13) instead of skipping sanity: 300 mAh
+            // over a displayed +2% implies >=10000 mAh capacity even
+            // at +3% real, and must not beat the integrated estimate.
+            it.isFinite() && it in 1f..30000f && (designMah <= 0 || when {
+                gainedPercent >= 5 ->
+                    it * 100f / gainedPercent in
+                        designMah * 0.3f..designMah * 1.3f
+                else ->
+                    it * 100f / max(1, gainedPercent + 1) <=
+                        designMah * 1.3f &&
+                        (gainedPercent <= 1 ||
+                            it * 100f / (gainedPercent - 1) >=
+                                designMah * 0.3f)
+            })
         }
-        if (sane.isNotEmpty()) {
-            return if (designMah > 0 && gainedPercent >= 5) {
-                sane.minByOrNull {
-                    kotlin.math.abs(it * 100f / gainedPercent - designMah)
-                }!!
-            } else sane.max()
-        }
-        return integratedMah.coerceAtLeast(0f)
+        // Full-coverage witness first; scaled partial coverage next;
+        // raw partial delta last (it undercounts by construction).
+        sane(directCandidate)?.let { return it }
+        sane(scaledCandidate)?.let { return it }
+        sane(rawCandidate)?.let { return it }
+        // NaN/infinite integrated must never become the session
+        // charge (v0.4.13): coerceAtLeast keeps NaN as NaN.
+        return if (integratedMah.isFinite())
+            integratedMah.coerceAtLeast(0f) else 0f
     }
 
     fun healthPercent(estimatedMah: Float, designMah: Int): Float =
-        if (designMah > 0) (estimatedMah * 100f / designMah).coerceIn(40f, 110f) else 0f
+        // Bounds already applied to candidates (30-130% of design);
+        // clamping display at 40% hid a real degraded battery
+        // (v0.4.12). Only guard nonsense/non-finite values.
+        if (designMah > 0 && estimatedMah.isFinite())
+            (estimatedMah * 100f / designMah).coerceIn(0f, 130f) else 0f
 
     /** Real charge cycles: system extra, else Shizuku, else tracked est. */
     data class Cycles(val text: String, val source: String, val real: Boolean)
@@ -489,10 +1960,15 @@ object Logic {
             val s = o["s"]
             val mah = o["mah"]
             val w = o["w"]
+            val mv = o["mv"]
+            val vc = o["vc"]
             if (t == null || l == null || c == null || temp == null ||
                 (s != null && s !is Boolean) ||
                 (mah != null && mah !is Number) ||
                 (w != null && w !is Number) ||
+                (mv != null && mv !is Number) ||
+                (vc != null && vc !is Boolean) ||
+                (mv is Number && !integralIn(mv, 0, 30000)) ||
                 !integralIn(t, 1, MAX_STORED_TS) ||
                 !integralIn(l, 0, 100) ||
                 (mah is Number && !integralIn(mah, 0, 30000)) ||
@@ -510,7 +1986,9 @@ object Logic {
                     t.toLong(), l.toInt(), c, temp.toFloat(),
                     s as? Boolean ?: false,
                     (mah as? Number)?.toInt(),
-                    (w as? Number)?.toFloat() ?: 0f
+                    (w as? Number)?.toFloat() ?: 0f,
+                    (mv as? Number)?.toInt() ?: 0,
+                    vc as? Boolean ?: false
                 )
             )
         }
@@ -695,10 +2173,33 @@ object Logic {
      * only accepts the allowlist in isValidSettingValue, so exporting
      * a transient key would make our own backup unrestorable.
      */
+    // Allowlist, not denylist (v0.4.11): exactly the keys
+    // isValidSettingValue accepts. A denylist exported any unknown/
+    // future key, and import then rejected our own backup.
+    // Transient keys (alert_fired*, active_session*, last_*,
+    // active_cable*, hz_test_active*, period_*) are absent here.
+    private val EXPORTABLE_SETTING_KEYS = setOf(
+        "theme", "accent", "accent_custom", "monitoring", "monitor_notif",
+        "rich_notif", "unplug_summary", "alert_charge_on", "alert_low_on",
+        "alert_temp_on", "alert_die_by_on", "alert_limit80_on",
+        "calibration_reminder_on", "streak_notif", "quiet_on",
+        "charging_screen", "glass_style", "notif_lockscreen",
+        "notif_keep_top", "notif_no_update_screen_off", "notif_show_drain",
+        "notif_show_screen", "notif_show_sleep", "dynamic_colours",
+        "motion_on", "vibration_on", "v047_defaults_done", "dual_cell",
+        "cells_series", "close_inactivity", "exclude_recents",
+        "start_after_boot", "new_session_mode", "calibration_last_ms",
+        "battery_replaced_on", "notif_icon_type", "notif_appearance",
+        "notif_refresh_sec", "quiet_start", "quiet_end", "alert_volume",
+        "animation_intensity", "recent_colours", "alert_die_by_hours",
+        "alert_charge_at", "alert_low_at", "alert_temp_at",
+        "design_capacity", "wake_hour", "wake_minute", "streak_target",
+        "total_charged_mah", "total_discharged_mah", "hz_segments",
+        "streak_days", "shutdown_log"
+    )
+
     fun isExportableSettingKey(key: String): Boolean =
-        !key.startsWith("alert_fired") && !key.startsWith("active_session") &&
-            !key.startsWith("last_") && !key.startsWith("active_cable") &&
-            !key.startsWith("hz_test_active") && !key.startsWith("period_")
+        key in EXPORTABLE_SETTING_KEYS
 
     /** Known settings keys with type + range checks. Unknown key = invalid. */
     fun isValidSettingValue(key: String, value: Any?): Boolean {
@@ -762,17 +2263,36 @@ object Logic {
         }
     }
 
+    /**
+     * Read at most [maxChars] chars; null when the input is longer
+     * (v0.4.11: backup import must not readText() an unbounded file
+     * into memory — a huge picked file OOM-crashed the import).
+     */
+    fun readBoundedText(reader: java.io.Reader, maxChars: Int): String? {
+        val sb = StringBuilder()
+        val buf = CharArray(8192)
+        while (true) {
+            val n = reader.read(buf)
+            if (n < 0) break
+            if (sb.length + n > maxChars) return null
+            sb.append(buf, 0, n)
+        }
+        return sb.toString()
+    }
+
     fun clampAccentIndex(index: Int, accentCount: Int): Int =
         if (accentCount <= 0) 0 else index.coerceIn(0, accentCount - 1)
 
     fun isValidHistorySample(
         t: Long, level: Int, tempC: Double, chargeMah: Int?, nowMs: Long,
-        watts: Double? = null
+        watts: Double? = null, voltageMv: Int = 0,
+        voltageCoarse: Boolean = false
     ): Boolean =
         t > 0 && t <= nowMs + 24 * 3600 * 1000L && level in 0..100 &&
             tempC.isFinite() && tempC in -20.0..80.0 &&
             (chargeMah == null || chargeMah in 0..30000) &&
-            (watts == null || (watts.isFinite() && watts in 0.0..300.0))
+            (watts == null || (watts.isFinite() && watts in 0.0..300.0)) &&
+            voltageMv in 0..30000
 
     fun isValidSessionRow(
         start: Long, end: Long, startLevel: Int, endLevel: Int,
@@ -823,29 +2343,202 @@ object Logic {
         counterGainedMah: Float? = null
     ): ChargingDetail {
         val sorted = samples.filter { it.t >= sessionStartMs }.sortedBy { it.t }
-        var onPct = 0; var offPct = 0
+        var onPctF = 0f; var offPctF = 0f
         var onMah = 0f; var offMah = 0f; var mahSeen = false
         var onMs = 0L; var offMs = 0L
+        // Two passes (v0.4.12): first collect segments and learn
+        // whether any sane counter segment exists. A glitch /
+        // wrong-direction / missing-counter segment then falls back
+        // to level-implied mAh (design known) instead of counting 0,
+        // but only when real counter evidence exists somewhere —
+        // otherwise gainedMah stays honestly null, never a fake
+        // design-implied 100% efficiency.
+        data class Seg(val onFrac: Float, val pct: Int, val mah: Float?)
+        val segs = mutableListOf<Seg>()
+        // One robust reference for segment + direct-gain guards
+        // when design is unknown (v0.4.17): only charging
+        // samples vote — a stale discharging sample poisoned
+        // the direct-gain guard (sane 1500 rejected, glitch
+        // 4000 accepted).
+        val sessionReference = if (designMah in 500..20000) designMah
+            else robustReferenceMah(sorted, true)
         for (i in 0 until sorted.size - 1) {
             val a = sorted[i]; val b = sorted[i + 1]
             val dt = b.t - a.t
-            if (dt <= 0 || dt > 30 * 60 * 1000L) continue
+            if (dt <= 0) continue
             if (!a.charging && !b.charging) continue
             val pct = max(0, b.level - a.level)
-            val mahDelta = if (a.chargeMah != null && b.chargeMah != null)
-                max(0, b.chargeMah - a.chargeMah).toFloat() else null
-            if (a.screenOn) {
-                onPct += pct; onMs += dt
-                if (mahDelta != null) { onMah += mahDelta; mahSeen = true }
-            } else {
-                offPct += pct; offMs += dt
-                if (mahDelta != null) { offMah += mahDelta; mahSeen = true }
+            // Shared glitch guard (v0.4.11) + wrong-direction reset
+            // and stuck counter (v0.4.12): counter falling while
+            // charging, or barely moving while level gained 2%+,
+            // is not real charge data for this segment. Design
+            // unknown (v0.4.14): guard against the reference
+            // derived from counter/level instead of not guarding
+            // at all; no derivable reference = fallback segment.
+            val mahDelta = if (a.chargeMah != null && b.chargeMah != null) {
+                val d = b.chargeMah - a.chargeMah
+                val reference = sessionReference
+                val implied = if (reference != null)
+                    d * 100f / reference else Float.MAX_VALUE
+                if (d < 0 || reference == null ||
+                    isCounterGlitch(d.toFloat(), b.level - a.level, reference) ||
+                    (pct >= 2 && implied < pct * 0.35f)
+                ) null else d.toFloat()
+            } else null
+            // Long sparse gap (v0.4.12): split drain with the same
+            // 30m screen-on cap fraction as periodStats instead of
+            // dropping the whole segment (screen split read 0/0).
+            val onPartMs = if (a.screenOn) min(dt, 30 * 60 * 1000L) else 0L
+            onMs += onPartMs; offMs += dt - onPartMs
+            segs += Seg(onPartMs.toFloat() / dt, pct, mahDelta)
+        }
+        mahSeen = segs.any { it.mah != null }
+        for (seg in segs) {
+            onPctF += seg.pct * seg.onFrac
+            offPctF += seg.pct * (1f - seg.onFrac)
+            val mah = seg.mah ?: if (mahSeen && designMah in 500..20000)
+                seg.pct * designMah / 100f else null
+            if (mah != null) {
+                onMah += mah * seg.onFrac
+                offMah += mah * (1f - seg.onFrac)
             }
         }
+        val onPct = onPctF.roundToInt(); val offPct = offPctF.roundToInt()
         val duration = max(0L, nowMs - sessionStartMs)
         val gainedPct = max(0, currentLevel - startLevel)
-        val gainedMah = counterGainedMah?.takeIf { it > 0 }
-            ?: if (mahSeen && onMah + offMah > 0) onMah + offMah else null
+        // A fallback segment (glitch/missing counter) with a
+        // real level gain contributes design-implied mAh above
+        // only when design is known. Design unknown (v0.4.14)
+        // the segment sum is partial, so it cannot be the
+        // gained total beside the full gained % — honest null
+        // unless a sane direct counter gain covers the session.
+        val partialMah = designMah !in 500..20000 &&
+            segs.any { it.mah == null && it.pct > 0 }
+        // Direct counter gain guard (v0.4.14): design unknown
+        // no longer accepts any gain (6000 mAh for +20% read as
+        // real). Reference is the robust own-state vote above
+        // (v0.4.17; a stale discharging sample poisoned the
+        // old earliest-sample reference). With no charging
+        // counter sample, the gain must at least imply a
+        // plausible 500..20000 mAh battery allowing +-1% level
+        // coarseness. But charging counter samples with no
+        // honest reference (v0.4.18: two disagreeing samples)
+        // make the gain unguardable — it must read honestly
+        // null, not fall through to the no-counter plausible
+        // branch that accepted a glitch 4000 mAh for +20%.
+        // A stuck direct gain (barely moving while level
+        // gained 2%+) is not evidence either, and non-finite
+        // never is. When the reference is derived from the
+        // samples' own counter/level (design unknown,
+        // v0.4.20) it already reflects the real capacity,
+        // degraded or not, so the gain's implied % must
+        // match the level gain within +-2% (v0.4.22;
+        // level coarseness is +-1% over the two endpoints,
+        // the derived reference carries the rest). The
+        // loose 0.35 bound alone accepted a glitch 1000
+        // mAh for +20% (implied 13.4%) against a sane
+        // ~7459 derived reference, and a +-3% bound still
+        // accepted a glitch 1304 mAh for +20% (implied
+        // 17.4%) against a ~7483 majority reference once
+        // the minority-witness pick was fixed. Design
+        // known keeps the loose bound: 1200 mAh for +20%
+        // against a 7500 design is a real degraded
+        // battery, not a glitch.
+        val directReference = sessionReference
+        val chargingCounterSeen = sorted.any {
+            it.charging && it.chargeMah != null
+        }
+        val directGain = counterGainedMah?.takeIf { gain ->
+            gain.isFinite() && gain > 0 && when {
+                directReference != null ->
+                    !isCounterGlitch(gain, gainedPct, directReference) &&
+                        !(gainedPct >= 2 &&
+                            gain * 100f / directReference <
+                                gainedPct * 0.35f) &&
+                        !(designMah !in 500..20000 &&
+                            kotlin.math.abs(
+                                gain * 100f / directReference -
+                                    gainedPct
+                            ) > 2f)
+                chargingCounterSeen -> false
+                else -> gain * 100f / (gainedPct + 1) <= 20000f &&
+                    (gainedPct < 2 ||
+                        gain * 100f / (gainedPct - 1) >= 500f)
+            }
+        }
+        // Coverage (v0.4.15 hole 3): history covering only part
+        // of the session (segment level gain far from the
+        // session gained %, +-1% level coarseness allowed)
+        // summed its partial mAh as the gained total beside
+        // the full gained %. The segment sum is the total only
+        // when it covers the session; otherwise honest null
+        // unless a sane direct gain covers it.
+        val segPctTotal = segs.sumOf { it.pct }
+        val coveragePartial =
+            kotlin.math.abs(segPctTotal - gainedPct) > 1
+        // Time coverage is separate: flat history (level never
+        // moved in samples) still observed the whole session's
+        // screen state, so a direct gain can split by time
+        // share; history covering half the session time cannot
+        // split the unobserved half.
+        val coveredMs = onMs + offMs
+        val timePartial = duration > 0 &&
+            coveredMs < duration - max(5 * 60000L, duration / 10)
+        val gainedMah = directGain
+            ?: if (mahSeen && !partialMah && !coveragePartial &&
+                onMah + offMah > 0
+            ) onMah + offMah else null
+        // Split must sum to gainedMah (v0.4.14 observation):
+        // a partial sane segment plus a design-implied fallback
+        // segment summed 1350 beside a measured direct gain of
+        // 1200 on a degraded battery. The measured direct gain
+        // is the total; segment proportions only split it.
+        // Partial coverage (v0.4.15): the missing part's screen
+        // state is unknown, so no split is invented for it.
+        var splitMahSeen = mahSeen && !partialMah &&
+            !coveragePartial && onMah + offMah > 0
+        if (directGain != null && mahSeen && !partialMah &&
+            !coveragePartial && onMah + offMah > 0
+        ) {
+            val scale = directGain / (onMah + offMah)
+            onMah *= scale; offMah *= scale
+            splitMahSeen = true
+        }
+        // Missing-mid-counter (v0.4.13): no segment had a sane
+        // counter pair, but a sane direct counter gain is real
+        // evidence, so the screen split must not read null/null
+        // beside a measured gainedMah. Split the measured gain
+        // by the segments' level-% share (time share when the
+        // level never moved); the split sums to gainedMah, not
+        // to a design-implied number. Same when the segment
+        // sum is partial (design unknown fallback segment),
+        // and when history is flat (v0.4.15 hole 1): 0 mAh
+        // segments counted as evidence and the split read 0/0
+        // beside a 1500 mAh direct gain.
+        // Coverage gate (v0.4.16): segment level gain covering
+        // only part of the session must not invent a pct-share
+        // split when the counter is missing, while the same
+        // data with a sane counter reads null. Flat history
+        // (segment gain 0, full time observed) still splits
+        // by time share.
+        if ((!mahSeen || partialMah || onMah + offMah <= 0f) &&
+            !timePartial && gainedMah != null &&
+            (!coveragePartial || segPctTotal == 0)
+        ) {
+            val totalPctF = onPctF + offPctF
+            when {
+                totalPctF > 0f -> {
+                    onMah = gainedMah * onPctF / totalPctF
+                    offMah = gainedMah - onMah
+                    splitMahSeen = true
+                }
+                onMs + offMs > 0 -> {
+                    onMah = gainedMah * onMs / (onMs + offMs)
+                    offMah = gainedMah - onMah
+                    splitMahSeen = true
+                }
+            }
+        }
         fun speed(pct: Int, ms: Long): Float? =
             if (ms >= 60000) pct * 3600000f / ms else null
         fun avgMa(mah: Float?, ms: Long): Float? =
@@ -870,15 +2563,15 @@ object Logic {
         return ChargingDetail(
             durationMs = duration, gainedPercent = gainedPct, gainedMah = gainedMah,
             screenOnPercent = onPct, screenOffPercent = offPct,
-            screenOnMah = if (mahSeen) onMah else null,
-            screenOffMah = if (mahSeen) offMah else null,
+            screenOnMah = if (splitMahSeen) onMah else null,
+            screenOffMah = if (splitMahSeen) offMah else null,
             screenOnMs = onMs, screenOffMs = offMs,
             speedPerHour = speed(gainedPct, duration),
             screenOnSpeedPerHour = speed(onPct, onMs),
             screenOffSpeedPerHour = speed(offPct, offMs),
             avgMa = avgMa(gainedMah, duration),
-            screenOnAvgMa = avgMa(if (mahSeen) onMah else null, onMs),
-            screenOffAvgMa = avgMa(if (mahSeen) offMah else null, offMs),
+            screenOnAvgMa = avgMa(if (splitMahSeen) onMah else null, onMs),
+            screenOffAvgMa = avgMa(if (splitMahSeen) offMah else null, offMs),
             wearCycles = wear, efficiencyPercent = efficiency,
             efficiencyNote = note
         )
@@ -903,8 +2596,16 @@ object Logic {
             get() = if (durationMs > 0) screenOnMs * 100f / durationMs else 0f
     }
 
-    /** Derive discharge periods (unplug to next plug) from history samples. */
-    fun dischargePeriods(samples: List<Sample>): List<DischargePeriod> {
+    /**
+     * Derive discharge periods (unplug to next plug) from history
+     * samples. lostMah sums sane counter segments (shared glitch
+     * guard, v0.4.11) instead of first-minus-last, so one counter
+     * reset cannot fake the whole period's usage. Without a known
+     * capacity the first counter reading is the guard reference.
+     */
+    fun dischargePeriods(
+        samples: List<Sample>, capacityMah: Int = 0
+    ): List<DischargePeriod> {
         val sorted = samples.sortedBy { it.t }
         val out = mutableListOf<DischargePeriod>()
         var run = mutableListOf<Sample>()
@@ -918,10 +2619,27 @@ object Logic {
                     if (run[i].screenOn && dt > 0)
                         screenOn += min(dt, 30 * 60 * 1000L)
                 }
-                val firstMah = run.firstOrNull { it.chargeMah != null }?.chargeMah
-                val lastMah = run.lastOrNull { it.chargeMah != null }?.chargeMah
-                val lost = if (firstMah != null && lastMah != null && firstMah > lastMah)
-                    (firstMah - lastMah).toFloat() else null
+                var lostSum = 0f; var lostSeen = false
+                for (i in 0 until run.size - 1) {
+                    val a = run[i]; val b = run[i + 1]
+                    val am = a.chargeMah ?: continue
+                    val bm = b.chargeMah ?: continue
+                    val d = am - bm
+                    if (d <= 0) continue
+                    // Unknown capacity: estimate full capacity from
+                    // counter/level (raw counter alone shrinks with
+                    // level and would false-flag sane segments).
+                    val reference = when {
+                        capacityMah in 500..20000 -> capacityMah
+                        a.level in 1..100 && am > 0 ->
+                            (am * 100 / a.level).coerceIn(500, 20000)
+                        else -> continue
+                    }
+                    if (isCounterGlitch(d.toFloat(), a.level - b.level, reference))
+                        continue
+                    lostSum += d; lostSeen = true
+                }
+                val lost = if (lostSeen && lostSum > 0f) lostSum else null
                 val period = DischargePeriod(
                     run.first().t, run.last().t, run.first().level, run.last().level,
                     screenOn, lost
@@ -937,30 +2655,368 @@ object Logic {
         return out
     }
 
+    /** One capacity witness for health (v0.4.9, no Shizuku needed). */
+    data class HealthCandidate(
+        val capacityMah: Float,
+        val weight: Float, // bigger % span / coverage = more weight
+        val source: String, // "Charging" / "Discharge" / "Full-charge counter"
+        val spanPercent: Int,
+        val endMs: Long
+    )
+
     data class HealthEstimate(
         val estimatedMah: Float?, val validSessions: Int,
         val totalPercentCharged: Int, val totalMahCharged: Float,
-        val points: List<Pair<Long, Float>> // (session end, capacity estimate)
+        val points: List<Pair<Long, Float>>, // (end, capacity estimate)
+        val sourceCount: Int = 0,
+        val chargingSources: Int = 0,
+        val dischargeSources: Int = 0,
+        val fullChargeSources: Int = 0,
+        val confidenceLabel: String = "Learning",
+        val rangeLowPercent: Float? = null,
+        val rangeHighPercent: Float? = null,
+        val voltageCheckLabel: String =
+            "Voltage check skipped — no precise rest voltage yet",
+        val totalSpanPercent: Int = 0
+    ) {
+        /** "3 sources (2 charging, 1 discharge)" style, honest count. */
+        val sourcesText: String get() {
+            if (sourceCount <= 0) return "0 sources yet"
+            val parts = mutableListOf<String>()
+            if (chargingSources > 0) parts += "$chargingSources charging"
+            if (dischargeSources > 0) parts += "$dischargeSources discharge"
+            if (fullChargeSources > 0)
+                parts += "$fullChargeSources full-charge counter"
+            return "$sourceCount source${if (sourceCount == 1) "" else "s"}" +
+                if (parts.isEmpty()) "" else " (${parts.joinToString(", ")})"
+        }
+    }
+
+    /**
+     * Rest (open-circuit) voltage -> percent estimate, typical Li-ion
+     * curve. Null when voltage is coarse whole-volts (OPPO reports
+     * 3/4 V: a fake precise check must never run on that), missing, or
+     * outside the plausible single-cell range. Estimate only.
+     */
+    fun restVoltagePercent(voltageMv: Int, coarse: Boolean): Float? {
+        if (coarse || voltageMv !in 3000..4500) return null
+        if (voltageMv % 1000 == 0) return null // whole-volts reporter
+        val curve = listOf(
+            3300 to 0f, 3500 to 5f, 3600 to 10f, 3700 to 20f,
+            3750 to 30f, 3800 to 40f, 3850 to 50f, 3900 to 60f,
+            3950 to 70f, 4000 to 80f, 4100 to 90f, 4200 to 100f,
+            4500 to 100f
+        )
+        if (voltageMv <= curve.first().first) return 0f
+        for (i in 0 until curve.size - 1) {
+            val (v0, p0) = curve[i]; val (v1, p1) = curve[i + 1]
+            if (voltageMv in v0..v1) {
+                return p0 + (p1 - p0) * (voltageMv - v0) / (v1 - v0)
+            }
+        }
+        return 100f
+    }
+
+    data class VoltageCheck(
+        val label: String, val weightFactor: Float,
+        val checkedSamples: Int, val medianMismatchPercent: Float?
     )
 
     /**
-     * Health from moving average of the last 5 valid sessions.
-     * Valid = charged at least 20% with measured mAh (stated in UI).
+     * Voltage cross-check over rest samples (discharging, screen off,
+     * precise voltage): rest-voltage percent vs system level. Big
+     * mismatch down-weights (or rejects) a candidate; coarse
+     * whole-volts devices skip the check, labelled as skipped.
      */
-    fun healthEstimate(sessions: List<Session>, designMah: Int = 0): HealthEstimate {
-        val valid = healthSessions(sessions, designMah).sortedBy { it.end }
-        val points = valid.map {
-            it.end to tempCorrectedCapacity(it.chargeMah * 100f / it.gained, it.peakTempC)
+    fun voltageCrossCheck(samples: List<Sample>): VoltageCheck {
+        val rest = samples.filter { !it.charging && !it.screenOn }
+        val mismatches = rest.mapNotNull { smp ->
+            restVoltagePercent(smp.voltageMv, smp.voltageCoarse)
+                ?.let { kotlin.math.abs(it - smp.level) }
+        }.sorted()
+        if (mismatches.isEmpty()) {
+            val coarse = samples.any { it.voltageCoarse && it.voltageMv > 0 }
+            return VoltageCheck(
+                if (coarse)
+                    "Voltage check skipped — device reports whole volts"
+                else
+                    "Voltage check skipped — no precise rest voltage yet",
+                1f, 0, null
+            )
         }
-        val last5 = points.takeLast(5)
-        val avg = if (last5.isEmpty()) null
-            else last5.sumOf { it.second.toDouble() }.toFloat() / last5.size
+        val median = mismatches[mismatches.size / 2]
+        return when {
+            median <= 10f -> VoltageCheck(
+                "Voltage check passed (est., ${mismatches.size} rest samples)",
+                1f, mismatches.size, median)
+            median <= 15f -> VoltageCheck(
+                "Voltage check: small mismatch (est.) — weight reduced",
+                0.8f, mismatches.size, median)
+            median <= 25f -> VoltageCheck(
+                "Voltage check: mismatch (est.) — weight reduced",
+                0.4f, mismatches.size, median)
+            else -> VoltageCheck(
+                "Voltage check: large mismatch (est.) — candidate rejected",
+                0f, mismatches.size, median)
+        }
+    }
+
+    /**
+     * Discharge-run capacity candidates: clean-segment counter drop /
+     * level drop per discharging run (20%+ span, 60%+ coverage).
+     * Glitch segments are dropped by the shared counter guard, so a
+     * counter reset inside a run cannot fake a capacity.
+     */
+    fun dischargeHealthCandidates(
+        samples: List<Sample>, designMah: Int = 0
+    ): List<HealthCandidate> {
+        val sorted = samples.sortedBy { it.t }
+        val runs = mutableListOf<List<Sample>>()
+        var run = mutableListOf<Sample>()
+        fun flush() {
+            if (run.size >= 2) runs += run
+            run = mutableListOf()
+        }
+        for (smp in sorted) {
+            val prev = run.lastOrNull()
+            if (smp.charging ||
+                (prev != null && smp.level - prev.level > 2)
+            ) {
+                flush()
+                if (!smp.charging) run.add(smp)
+            } else run.add(smp)
+        }
+        flush()
+        val out = mutableListOf<HealthCandidate>()
+        for (r in runs) {
+            var counterDrop = 0f
+            var levelDrop = 0
+            for (i in 0 until r.size - 1) {
+                val a = r[i]; val b = r[i + 1]
+                val dt = b.t - a.t
+                if (dt <= 0 || dt > 24 * 3600 * 1000L) continue
+                val drop = a.level - b.level
+                if (drop < 0) continue
+                val am = a.chargeMah ?: continue
+                val bm = b.chargeMah ?: continue
+                val cDrop = am - bm
+                if (cDrop < 0) continue // counter rose: reset/charge blip
+                // Unknown design: estimate full capacity from
+                // counter/level (v0.4.12, same as dischargePeriods).
+                // The remaining counter alone shrinks with level and
+                // false-flagged every sane low-level segment.
+                val reference = when {
+                    designMah in 500..20000 -> designMah
+                    a.level in 1..100 && am > 0 ->
+                        (am * 100 / a.level).coerceIn(500, 20000)
+                    else -> continue
+                }
+                if (isCounterGlitch(cDrop.toFloat(), drop, reference))
+                    continue
+                // Counter stuck while level fell a lot: undercount.
+                val implied = cDrop * 100f / reference
+                if (drop >= 5 && implied < drop * 0.35f) continue
+                counterDrop += cDrop
+                levelDrop += drop
+            }
+            if (levelDrop < 20 || counterDrop <= 0f) continue
+            val totalDrop = r.first().level - r.last().level
+            val coverage = if (totalDrop > 0)
+                (levelDrop.toFloat() / totalDrop).coerceIn(0f, 1f) else 0f
+            if (coverage < 0.6f) continue
+            val rawCap = counterDrop * 100f / levelDrop
+            val cap = tempCorrectedCapacity(
+                rawCap, r.maxOf { it.tempC })
+            if (!isSaneCapacity(cap, designMah)) continue
+            val vCheck = voltageCrossCheck(r)
+            if (vCheck.weightFactor <= 0f) continue
+            out += HealthCandidate(
+                capacityMah = cap,
+                weight = levelDrop * coverage * vCheck.weightFactor,
+                source = "Discharge",
+                spanPercent = levelDrop,
+                endMs = r.last().t
+            )
+        }
+        return out
+    }
+
+    /**
+     * Full-charge counter candidates: at 100% the remaining-charge
+     * counter IS the full capacity (when the device reports it).
+     * Clustered per full-charge event (6h gap), median counter,
+     * highest weight. Bounds/suspect filter still applies later.
+     */
+    fun fullChargeCandidates(
+        samples: List<Sample>, designMah: Int = 0
+    ): List<HealthCandidate> {
+        val full = samples.filter {
+            it.level >= 100 && it.chargeMah != null &&
+                isSaneCapacity(it.chargeMah.toFloat(), designMah)
+        }.sortedBy { it.t }
+        val out = mutableListOf<HealthCandidate>()
+        var cluster = mutableListOf<Sample>()
+        fun flush() {
+            if (cluster.isEmpty()) return
+            val counters = cluster.map { it.chargeMah!!.toFloat() }.sorted()
+            // True median for every cluster size: a 2-sample cluster
+            // averages the pair, so one high glitch sample cannot set
+            // the capacity by itself (max did exactly that).
+            val mid = counters.size / 2
+            val cap = if (counters.size % 2 == 1) counters[mid]
+                else (counters[mid - 1] + counters[mid]) / 2f
+            out += HealthCandidate(
+                capacityMah = cap, weight = 150f,
+                source = "Full-charge counter", spanPercent = 100,
+                endMs = cluster.last().t
+            )
+            cluster = mutableListOf()
+        }
+        for (smp in full) {
+            val prev = cluster.lastOrNull()
+            if (prev != null && smp.t - prev.t > 6 * 3600 * 1000L) flush()
+            cluster.add(smp)
+        }
+        flush()
+        return out
+    }
+
+    /**
+     * Suspect filter, both sides: capacity under 60% or over 110% of
+     * design is suspect and counts only when at least 3 such sources
+     * agree (within 10% of design of their median). Bounds (30-130%)
+     * were already applied when candidates were built.
+     */
+    fun filterSuspectCandidates(
+        candidates: List<HealthCandidate>, designMah: Int
+    ): List<HealthCandidate> {
+        if (designMah <= 0) return candidates
+        val normal = candidates.filter {
+            it.capacityMah in designMah * 0.6f..designMah * 1.1f
+        }
+        fun agreeingSuspects(
+            pool: List<HealthCandidate>
+        ): List<HealthCandidate> {
+            if (pool.size < 3) return emptyList()
+            val caps = pool.map { it.capacityMah }.sorted()
+            val median = caps[caps.size / 2]
+            val agreeing = pool.filter {
+                kotlin.math.abs(it.capacityMah - median) <= designMah * 0.1f
+            }
+            return if (agreeing.size >= 3) agreeing else emptyList()
+        }
+        val low = candidates.filter { it.capacityMah < designMah * 0.6f }
+        val high = candidates.filter { it.capacityMah > designMah * 1.1f }
+        return (normal + agreeingSuspects(low) + agreeingSuspects(high))
+            .sortedBy { it.endMs }
+    }
+
+    /** Weighted quantile (0..1) of candidate capacities. */
+    fun weightedCapacityQuantile(
+        candidates: List<HealthCandidate>, q: Float
+    ): Float? {
+        if (candidates.isEmpty()) return null
+        val sorted = candidates.sortedBy { it.capacityMah }
+        val total = sorted.sumOf { it.weight.toDouble() }
+        if (total <= 0.0) return null
+        val target = q.coerceIn(0f, 1f) * total
+        var cum = 0.0
+        for (i in sorted.indices) {
+            cum += sorted[i].weight
+            if (cum > target) return sorted[i].capacityMah
+            if (cum == target) {
+                return if (i + 1 < sorted.size)
+                    (sorted[i].capacityMah + sorted[i + 1].capacityMah) / 2f
+                else sorted[i].capacityMah
+            }
+        }
+        return sorted.last().capacityMah
+    }
+
+    /**
+     * Health (v0.4.9, bina Shizuku): weighted median of capacity
+     * candidates from charging sessions + discharge runs + the
+     * full-charge counter. Bigger spans weigh more. One source alone
+     * never sets health (Learning until 2+ sources). Confidence and
+     * a tight range travel with the number; every value is an
+     * estimate, labelled as such by callers.
+     */
+    fun healthEstimate(
+        sessions: List<Session>, designMah: Int = 0,
+        samples: List<Sample> = emptyList()
+    ): HealthEstimate {
+        val charging = sessions.filter {
+            it.gained >= 20 && it.chargeMah > 0f &&
+                isSaneCapacity(it.chargeMah * 100f / it.gained, designMah)
+        }.map {
+            HealthCandidate(
+                capacityMah = tempCorrectedCapacity(
+                    it.chargeMah * 100f / it.gained, it.peakTempC),
+                weight = it.gained.toFloat(),
+                source = "Charging", spanPercent = it.gained,
+                endMs = it.end
+            )
+        }
+        val all = filterSuspectCandidates(
+            charging + dischargeHealthCandidates(samples, designMah) +
+                fullChargeCandidates(samples, designMah),
+            designMah
+        )
+        // Recent evidence decides; older points still feed the trend.
+        val used = all.sortedByDescending { it.endMs }.take(12)
+        val points = all.map { it.endMs to it.capacityMah }
+            .sortedBy { it.first }
+        val chargingUsed = used.filter { it.source == "Charging" }
+        val estimated = if (used.size >= 2)
+            weightedCapacityQuantile(used, 0.5f) else null
+        val totalSpan = used.sumOf { it.spanPercent }
+        var rangeLow: Float? = null
+        var rangeHigh: Float? = null
+        var spreadPercent = Float.MAX_VALUE
+        if (estimated != null && designMah > 0) {
+            val q25 = weightedCapacityQuantile(used, 0.25f) ?: estimated
+            val q75 = weightedCapacityQuantile(used, 0.75f) ?: estimated
+            spreadPercent = (q75 - q25) * 100f / designMah
+            val centre = healthPercent(estimated, designMah)
+            val pad = when {
+                used.size >= 5 -> 1f
+                used.size >= 3 -> 1.5f
+                else -> 2.5f
+            }
+            // Same 130 bound as healthPercent (v0.4.13): the old
+            // 110 clamp made an agreeing 120% centre show a
+            // 110-110% range that did not contain it.
+            rangeLow = minOf(
+                healthPercent(q25, designMah), centre - pad
+            ).coerceIn(0f, 130f)
+            rangeHigh = maxOf(
+                healthPercent(q75, designMah), centre + pad
+            ).coerceIn(0f, 130f)
+        }
+        val confidence = when {
+            estimated == null -> "Learning"
+            used.size >= 5 && totalSpan >= 300 &&
+                spreadPercent <= 6f -> "Verified"
+            else -> "Estimated"
+        }
         return HealthEstimate(
-            estimatedMah = avg,
-            validSessions = valid.size,
-            totalPercentCharged = valid.sumOf { it.gained },
-            totalMahCharged = valid.sumOf { it.chargeMah.toDouble() }.toFloat(),
-            points = points
+            estimatedMah = estimated,
+            validSessions = chargingUsed.size,
+            totalPercentCharged = chargingUsed.sumOf { it.spanPercent },
+            totalMahCharged = sessions.filter { sess ->
+                chargingUsed.any { it.endMs == sess.end }
+            }.sumOf { it.chargeMah.toDouble() }.toFloat(),
+            points = points,
+            sourceCount = used.size,
+            chargingSources = chargingUsed.size,
+            dischargeSources = used.count { it.source == "Discharge" },
+            fullChargeSources =
+                used.count { it.source == "Full-charge counter" },
+            confidenceLabel = confidence,
+            rangeLowPercent = rangeLow,
+            rangeHighPercent = rangeHigh,
+            voltageCheckLabel = voltageCrossCheck(samples).label,
+            totalSpanPercent = totalSpan
         )
     }
 
@@ -1322,6 +3378,72 @@ object Logic {
     )
 
     /**
+     * Start of the current charge/discharge period, validated
+     * against history (v0.4.11 screenshot bug: Used 36.9% in 6h20m
+     * an hour after charging to 69% — the stored period was stale
+     * because the charge/unplug flip was missed while the service
+     * was dead, and the stored start was trusted blindly).
+     * A charge event in history after [storedStart] (opposite-state
+     * samples, or a level jump against the period direction when
+     * the charge itself was never sampled) proves the stored start
+     * stale; the derived start wins. With no such event the stored
+     * start wins, even when it predates the kept history.
+     */
+    fun currentPeriodStart(
+        samples: List<Sample>, charging: Boolean, nowMs: Long,
+        storedStart: Long
+    ): Long {
+        val sorted = samples.filter { it.t in 1..nowMs }.sortedBy { it.t }
+        var derived = 0L
+        // Extreme level since the last reset, for cumulative
+        // against-direction movement (v0.4.12): a missed charge
+        // sampled in 1% steps (plugged not-charging / status lag)
+        // never shows a single 2% jump, but 64->65->66->67 is
+        // still a charge event the period must not span.
+        var extreme: Int? = null
+        for (i in sorted.indices) {
+            val smp = sorted[i]
+            if (smp.charging != charging) {
+                // Period begins at the first current-state sample
+                // after the opposite-state run (or at that sample
+                // when the flip has not been sampled yet).
+                derived = sorted.getOrNull(i + 1)?.t ?: smp.t
+                extreme = null
+            } else {
+                val ex = extreme
+                if (ex == null) {
+                    extreme = smp.level
+                } else {
+                    // Level moving against the period by 2%+ (single
+                    // jump or cumulative) = a missed opposite
+                    // period. 1% can be gauge recalibration; 2%+
+                    // resets honestly. While it keeps moving
+                    // against, derived keeps advancing to the peak.
+                    val against = if (charging) ex - smp.level
+                        else smp.level - ex
+                    if (against >= 2) {
+                        derived = smp.t
+                        // New period: extreme restarts at this
+                        // peak, or normal movement after it (still
+                        // above the old extreme) would keep
+                        // advancing the start forever.
+                        extreme = smp.level
+                    } else {
+                        extreme = if (charging) max(ex, smp.level)
+                            else min(ex, smp.level)
+                    }
+                }
+            }
+        }
+        return when {
+            derived > storedStart -> derived
+            storedStart in 1..nowMs -> storedStart
+            derived > 0 -> derived
+            else -> sorted.firstOrNull()?.t ?: nowMs
+        }.coerceIn(1, maxOf(1L, nowMs))
+    }
+
+    /**
      * Screen on/off split for the current charge/discharge period.
      * mAh from charge-counter deltas per segment (attributed to the screen
      * state at segment start); % from mAh/capacity, else level deltas.
@@ -1336,42 +3458,136 @@ object Logic {
         var onMs = 0L
         var onMah = 0f; var offMah = 0f; var mahSeen = false
         var onPctLevel = 0f; var offPctLevel = 0f
+        var onDroppedPct = 0f; var offDroppedPct = 0f
+        // Counter-implied % of sane segments (v0.4.15 hole 2):
+        // capacity unknown, % came from level only while mAh
+        // came from the counter, so a flat level with a sane
+        // 75 mAh drop read "0.0% (75 mAh)".
+        var onCounterPct = 0f; var offCounterPct = 0f
+        // One guard/% reference for the whole period (v0.4.15):
+        // deriving it per segment let a counter reset distort
+        // the next segment's reference (4000 mAh at 79% implied
+        // a 5063 mAh battery, so a sane 75 mAh read 1.48%).
+        // Earliest derivable counter/level pair wins.
+        // Only this period's own samples may set the reference
+        // (v0.4.16 stale-sample poison), and the earliest one
+        // alone is not trusted (v0.4.17 own-first glitch):
+        // robustReferenceMah votes across own-state samples.
+        val periodReference = if (capacityMah in 500..20000) capacityMah
+            else robustReferenceMah(sorted, charging)
         for (i in 0 until sorted.size - 1) {
             val a = sorted[i]; val b = sorted[i + 1]
             val dt = b.t - a.t
             if (dt <= 0) continue
+            // Opposite-state segment (stale samples from before a
+            // charge event): its drain/time is not this period's.
+            if (a.charging != charging || b.charging != charging) continue
             if (a.screenOn) onMs += min(dt, 30 * 60 * 1000L)
+            val levelDelta = if (charging) b.level - a.level
+                else a.level - b.level
+            // Shared glitch guard (v0.4.11): one counter reset must
+            // not inflate Used/screen-split % and %/h. A dropped
+            // segment falls back to level % (mahSeen stays honest).
+            var counterPctDelta: Float? = null
             val mahDelta = if (a.chargeMah != null && b.chargeMah != null) {
                 val d = if (charging) b.chargeMah - a.chargeMah
                     else a.chargeMah - b.chargeMah
-                max(0, d).toFloat()
+                // Wrong-direction counter (reset) and stuck counter
+                // (barely moves while level moved 2%+) are glitches
+                // too (v0.4.12): counting them as 0 erased the
+                // segment's real drain from Used. Capacity unknown
+                // (v0.4.14): guard against the reference derived
+                // from counter/level instead of not guarding at
+                // all (a 2000 mAh reset read "2.0% (2075 mAh)");
+                // no derivable reference = level-% fallback.
+                // No per-segment fallback reference (v0.4.18):
+                // with no derivable reference it was always
+                // null anyway, and with two disagreeing
+                // samples it resurrected the segment start's
+                // arbitrary side of the disagreement.
+                val reference = periodReference
+                val implied = if (reference != null)
+                    d * 100f / reference else Float.MAX_VALUE
+                if (d < 0 || reference == null ||
+                    isCounterGlitch(d.toFloat(), levelDelta, reference) ||
+                    (levelDelta >= 2 && implied < levelDelta * 0.35f)
+                ) null else {
+                    counterPctDelta = implied
+                    d.toFloat()
+                }
             } else null
-            val pctDelta = max(0f, if (charging) (b.level - a.level).toFloat()
-                else (a.level - b.level).toFloat())
-            if (a.screenOn) {
-                onPctLevel += pctDelta
-                if (mahDelta != null) { onMah += mahDelta; mahSeen = true }
+            val pctDelta = max(0f, levelDelta.toFloat())
+            // Drain split uses the SAME fraction as screen-on time
+            // (v0.4.11): a long gap after a screen-on sample caps
+            // on-time at 30m, so only that fraction of its drain is
+            // screen-on; the rest is screen-off/unobserved. Before,
+            // all drain went to screen-on while its time was
+            // capped — screen-off read 0.0% and on %/h exploded.
+            val onFrac = if (a.screenOn)
+                min(dt, 30 * 60 * 1000L).toFloat() / dt else 0f
+            onPctLevel += pctDelta * onFrac
+            offPctLevel += pctDelta * (1f - onFrac)
+            if (mahDelta != null) {
+                onMah += mahDelta * onFrac
+                offMah += mahDelta * (1f - onFrac)
+                val cp = counterPctDelta ?: 0f
+                onCounterPct += cp * onFrac
+                offCounterPct += cp * (1f - onFrac)
+                mahSeen = true
             } else {
-                offPctLevel += pctDelta
-                if (mahDelta != null) { offMah += mahDelta; mahSeen = true }
+                // Glitch OR missing counter (v0.4.12): level % is
+                // the fallback for this segment either way. Before,
+                // a missing-counter segment contributed 0% whenever
+                // any other segment had counter data.
+                onDroppedPct += pctDelta * onFrac
+                offDroppedPct += pctDelta * (1f - onFrac)
             }
         }
         val duration = max(0L, nowMs - startMs)
         onMs = min(onMs, duration)
-        fun pct(mah: Float, levelPct: Float): Float? = when {
-            mahSeen && capacityMah in 500..20000 -> mah * 100f / capacityMah
-            mahSeen -> null
+        fun pct(
+            mah: Float, levelPct: Float, droppedPct: Float,
+            counterPct: Float
+        ): Float? = when {
+            // Sane counter % + level % of dropped/missing segments.
+            mahSeen && capacityMah in 500..20000 ->
+                mah * 100f / capacityMah + droppedPct
+            // Capacity unknown but sane counter segments exist
+            // (v0.4.15 hole 2): counter-implied % (against the
+            // derived counter/level reference) pairs with the
+            // counter mAh; fallback segments keep level %.
+            mahSeen -> counterPct + droppedPct
+            // No counter evidence: level % answers honestly
+            // (v0.4.12; before Used sat on "measuring" forever).
             else -> levelPct
         }
-        val onPct = pct(onMah, onPctLevel)
-        val offPct = pct(offMah, offPctLevel)
+        val onPct = pct(onMah, onPctLevel, onDroppedPct, onCounterPct)
+        val offPct = pct(offMah, offPctLevel, offDroppedPct, offCounterPct)
+        // mAh must pair with % (v0.4.13): fallback segments
+        // already add their level % above, so their
+        // level-implied mAh joins the mAh split too — before,
+        // "Used 4.0% (75 mAh)" paired 4% with only the sane
+        // segment's 75 mAh (implied total 300). Capacity
+        // unknown cannot imply mAh, so a side with fallback
+        // segments is honestly null instead of partial. No
+        // counter evidence at all stays null, never invented.
+        fun splitMah(mah: Float, droppedPct: Float): Float? = when {
+            !mahSeen -> null
+            capacityMah in 500..20000 ->
+                mah + droppedPct * capacityMah / 100f
+            droppedPct > 0f -> null
+            else -> mah
+        }
+        val onMahTotal = splitMah(onMah, onDroppedPct)
+        val offMahTotal = splitMah(offMah, offDroppedPct)
         return PeriodStats(
             durationMs = duration,
             screenOnMs = onMs, screenOffMs = duration - onMs,
-            screenOnMah = if (mahSeen) onMah else null,
-            screenOffMah = if (mahSeen) offMah else null,
+            screenOnMah = onMahTotal,
+            screenOffMah = offMahTotal,
             screenOnPercent = onPct, screenOffPercent = offPct,
-            totalMah = if (mahSeen) onMah + offMah else null,
+            totalMah = if (onMahTotal != null && offMahTotal != null)
+                onMahTotal + offMahTotal else null,
             totalPercent = if (onPct != null && offPct != null) onPct + offPct else null
         )
     }
@@ -1401,6 +3617,36 @@ object Logic {
         return formatDuration(ms)
     }
 
+    /**
+     * Percent per hour for a screen on/off split (v0.4.8). Null when the
+     * time is zero/too short (<1 min would explode the rate) or the
+     * percent is missing/invalid — never a fake or infinite rate.
+     */
+    fun percentPerHour(percent: Float?, ms: Long): Float? {
+        if (percent == null || !percent.isFinite() || percent < 0f) return null
+        if (ms < 60000L) return null
+        val rate = percent * 3600000f / ms
+        return if (rate.isFinite()) rate else null
+    }
+
+    /**
+     * One screen split value, shared by the notification lines and the
+     * in-app current-session card so both read the same. Rate first
+     * (v0.4.32, user-approved preview):
+     * "7.1%/h • 3h 42m • 26.3% (1912 mAh)". When percentPerHour has
+     * no honest rate the line simply starts with the time — no empty
+     * slot, no double separator.
+     */
+    fun screenSplitValue(ms: Long, percent: Float?, mah: Float?): String {
+        val pctText = percent?.takeIf { it.isFinite() }
+            ?.let { "%.1f%%".format(it) } ?: "—%"
+        val mahText = mah?.takeIf { it.isFinite() }
+            ?.let { " (${"%.0f".format(it)} mAh)" } ?: ""
+        val rateText = percentPerHour(percent, ms)
+            ?.let { "${"%.1f".format(it)}%/h • " } ?: ""
+        return "$rateText${formatDurationShort(ms)} • $pctText$mahText"
+    }
+
     data class NotifContent(val title: String, val collapsed: String, val lines: List<String>)
 
     /**
@@ -1415,6 +3661,7 @@ object Logic {
         activePerHour: Float?, idlePerHour: Float?,
         sleep: SleepSplit?,
         idleEstimated: Boolean = false,
+        activeEstimated: Boolean = false,
         showDrain: Boolean = true,
         showScreen: Boolean = true,
         showSleep: Boolean = true
@@ -1447,28 +3694,32 @@ object Logic {
         val leftText = timeLeftMinutes(level, ratePerHour)
             ?.let { " • ${formatMinutes(it)} left" } ?: ""
         val collapsed = "$level% • $state$leftText • $periodText"
-        fun split(label: String, ms: Long, pct: Float?, mah: Float?): String {
-            val pctText = pct?.let { "%.1f%%".format(it) } ?: "—%"
-            val mahText = mah?.let { " (${"%.0f".format(it)} mAh)" } ?: ""
-            return "$label: ${formatDurationShort(ms)} • $pctText$mahText"
-        }
+        fun split(label: String, ms: Long, pct: Float?, mah: Float?): String =
+            "$label: ${screenSplitValue(ms, pct, mah)}"
         val lines = mutableListOf<String>()
         if (charging) {
             val gained = period.totalPercent?.let { "+%.1f%%".format(it) } ?: "measuring"
             val mah = period.totalMah?.let { " (${"%.0f".format(it)} mAh)" } ?: ""
+            // Rate first on charging lines too (v0.4.32); no rate
+            // yet = line starts with the gained percent, clean.
             val speed = if (period.durationMs >= 60000 && period.totalPercent != null)
-                " • ${"%.1f".format(period.totalPercent * 3600000f / period.durationMs)}%/h"
+                "${"%.1f".format(period.totalPercent * 3600000f / period.durationMs)}%/h • "
                 else ""
-            lines.add("Charged: $gained$mah in ${formatDurationShort(period.durationMs)}$speed")
+            lines.add("Charged: $speed$gained$mah in ${formatDurationShort(period.durationMs)} since plug-in")
         } else {
             fun drain(v: Float?) = v?.let { "%.1f%%/h".format(it) } ?: "Measuring"
+            val activeText = drain(activePerHour) +
+                if (activePerHour != null && activeEstimated) " est." else ""
             val idleText = drain(idlePerHour) +
                 if (idlePerHour != null && idleEstimated) " est." else ""
             if (showDrain)
-                lines.add("Active drain: ${drain(activePerHour)} • Idle drain: $idleText")
+                lines.add("Active drain: $activeText • Idle drain: $idleText")
             val used = period.totalPercent?.let { "%.1f%%".format(it) } ?: "measuring"
             val mah = period.totalMah?.let { " (${"%.0f".format(it)} mAh)" } ?: ""
-            lines.add("Used: $used$mah in ${formatDurationShort(period.durationMs)}")
+            // Name the window (v0.4.30): system Battery screen
+            // totals are today's, this period is since unplug —
+            // without the label the two never look matched.
+            lines.add("Used: $used$mah in ${formatDurationShort(period.durationMs)} since unplug")
         }
         if (showScreen) {
             lines.add(split("Screen on", period.screenOnMs, period.screenOnPercent, period.screenOnMah))
@@ -1546,10 +3797,10 @@ object Logic {
      * Verified needs several large sessions; one session is Approximate.
      */
     fun healthConfidence(validSessions: Int, totalPercentCharged: Int): String = when {
-        validSessions <= 0 -> "Learning"
-        validSessions >= 5 && totalPercentCharged >= 200 -> "Verified"
-        validSessions >= 2 -> "Estimated"
-        else -> "Approximate"
+        // v0.4.9: a single source never sets health.
+        validSessions < 2 -> "Learning"
+        validSessions >= 5 && totalPercentCharged >= 300 -> "Verified"
+        else -> "Estimated"
     }
 
     /** Quiet-hours window check; window may wrap past midnight (22 -> 7). */
@@ -1719,23 +3970,66 @@ object Logic {
 
     // ---- v0.4.1 MiraHz-exact components, pure math for unit tests ----
 
-    /** Dock glow gradient alphas (centre, 0.55 stop, edge): MiraHz values. */
-    fun dockGlowAlphas(dark: Boolean): IntArray =
-        if (dark) intArrayOf(0x70, 0x2D, 0) else intArrayOf(0x40, 0x1A, 0)
+    /**
+     * Dock glow, NEW MiraHz reference values (MainScreen.kt MiraDock,
+     * re-read 2026-12-27): NO selected pill inside the dock. A 26x5dp
+     * solid accent dash sits centred over the selected tab just above
+     * the dock top edge (88dp container, dash y=6dp, dock 72dp at the
+     * bottom), and a soft tilted elliptical accent glow centred on
+     * the selected icon (centre y=46dp in the 88dp container) spills
+     * OUTSIDE the dock and fades out — never hard-clipped.
+     * Glow alpha by shadow intensity: Off 0, 10 -> 0.44, 16 -> 0.54,
+     * otherwise 0.34, plus 0.08 in dark. MiraVolt has no shadow
+     * intensity setting, so it uses the reference default branch:
+     * 0.34 light / 0.42 dark. Radial stops 0 / 0.55 (alpha x0.45) / 1
+     * transparent, radiusX 74dp, tilt -8 degrees, scaleY 0.58.
+     * Dash + glow slide together between tabs.
+     */
+    fun dockGlowAlpha(glowDp: Int = 6, dark: Boolean = false): Float {
+        val base = when (glowDp) {
+            0 -> 0f
+            10 -> 0.44f
+            16 -> 0.54f
+            else -> 0.34f
+        }
+        return base + if (dark && glowDp > 0) 0.08f else 0f
+    }
+
+    fun dockGlowAlphas(dark: Boolean): IntArray {
+        val centre = (dockGlowAlpha(dark = dark) * 255f).roundToInt()
+        val mid = (dockGlowAlpha(dark = dark) * 0.45f * 255f).roundToInt()
+        return intArrayOf(centre, mid, 0)
+    }
+
+    /** Reference glow radiusX: fixed 74dp (not tab-relative). */
+    fun dockGlowRadiusDp(tabWidthDp: Float = 0f): Float = 74f
 
     /**
-     * Rotated dock-glow ellipse half-extents in dp: base radius 52dp,
-     * scaled 1.45x wide / 0.78x tall, rotated -16 degrees. The glow is
-     * meant to spill past the tab (clipChildren=false), MiraHz style.
+     * Tilted (-8 deg) glow ellipse half-extents in dp: a=74,
+     * b=74*0.58. Vertical half-extent (~43.7dp) is larger than half
+     * the 72dp dock, so the glow spills above/below the dock exactly
+     * like the reference; parents must keep clipChildren=false.
      */
-    fun dockGlowHalfExtents(): Pair<Float, Float> {
-        val a = 52f * 1.45f; val b = 52f * 0.78f
-        val rad = Math.toRadians(16.0)
-        val c = kotlin.math.cos(rad); val s = kotlin.math.sin(rad)
-        val hx = kotlin.math.sqrt((a * c) * (a * c) + (b * s) * (b * s))
-        val hy = kotlin.math.sqrt((a * s) * (a * s) + (b * c) * (b * c))
+    fun dockGlowHalfExtents(
+        tabWidthDp: Float = 67f, dockHeightDp: Float = 72f
+    ): Pair<Float, Float> {
+        val a = dockGlowRadiusDp(tabWidthDp)
+        val b = a * 0.58f
+        val rad = Math.toRadians(8.0)
+        val c = kotlin.math.cos(rad); val sn = kotlin.math.sin(rad)
+        val hx = kotlin.math.sqrt((a * c) * (a * c) + (b * sn) * (b * sn))
+        val hy = kotlin.math.sqrt((a * sn) * (a * sn) + (b * c) * (b * c))
         return hx.toFloat() to hy.toFloat()
     }
+
+    /**
+     * Reference selected colour: lerp(accentReadable, accent,
+     * dark ? 0.25 : 0.45). Used for the top dash and the selected
+     * tab icon/label so all three read as one.
+     */
+    fun dockSelectedColor(
+        accent: Int, accentReadable: Int, dark: Boolean
+    ): Int = blendArgb(accentReadable, accent, if (dark) 0.25 else 0.45)
 
     /** Jelly switch mid-travel stretch: +55% width at centre (sin curve). */
     fun jellyStretch(fraction: Float): Float =
@@ -1982,10 +4276,21 @@ object Logic {
             pcts.size == 2 -> 3f
             else -> 4f
         }
-        val lo = minOf(pcts.min(), centre - pad).coerceIn(0f, 110f)
-        val hi = maxOf(pcts.max(), centre + pad).coerceIn(0f, 110f)
+        // 130 bound, same as healthPercent (v0.4.13), so the
+        // range always contains its centre.
+        val lo = minOf(pcts.min(), centre - pad).coerceIn(0f, 130f)
+        val hi = maxOf(pcts.max(), centre + pad).coerceIn(0f, 130f)
         return "%.0f–%.0f%% (est. range, %d session%s)".format(
             lo, hi, pcts.size, if (pcts.size == 1) "" else "s")
+    }
+
+    /** Tight weighted range text from a v0.4.9 health estimate. */
+    fun healthRangeText(est: HealthEstimate, designMah: Int): String? {
+        val lo = est.rangeLowPercent ?: return null
+        val hi = est.rangeHighPercent ?: return null
+        if (designMah <= 0 || est.estimatedMah == null) return null
+        return "%.0f–%.0f%% (est. range, %s)".format(
+            lo, hi, est.sourcesText)
     }
 
     /** Health trend summary: %/month slope, null if <2 points/<7 days span. */
@@ -2197,6 +4502,37 @@ object Logic {
         if (!motionOn) 0L else when (intensity.coerceIn(0, 2)) {
             0 -> 160L; 2 -> 380L; else -> 270L
         }
+
+    /**
+     * Header collapse decision from accumulated scroll travel
+     * (v0.4.32): 1 = hide (scrolled down past [thresholdPx]),
+     * -1 = show (scrolled up past it, or back near the top),
+     * 0 = keep current state. Pure so the direction logic is
+     * unit-tested without a phone.
+     */
+    fun headerScrollDecision(
+        accumulatedDyPx: Int, scrollYPx: Int, thresholdPx: Int
+    ): Int {
+        val t = thresholdPx.coerceAtLeast(1)
+        if (scrollYPx <= t) return -1
+        if (accumulatedDyPx >= t) return 1
+        if (accumulatedDyPx <= -t) return -1
+        return 0
+    }
+
+    /**
+     * Header show/hide duration scaled by the fraction of the
+     * travel still left, so reversing mid-animation continues
+     * smoothly from the current position at the same speed
+     * instead of restarting or snapping. Motion off (base 0)
+     * stays instant.
+     */
+    fun headerAnimDurationMs(baseMs: Long, distanceFraction: Float): Long {
+        if (baseMs <= 0L) return 0L
+        val f = distanceFraction.coerceIn(0f, 1f)
+        if (f <= 0f) return 0L
+        return (baseMs * f).toLong().coerceAtLeast(60L)
+    }
 
     /**
      * Fresh install = never updated (first == last install time) or

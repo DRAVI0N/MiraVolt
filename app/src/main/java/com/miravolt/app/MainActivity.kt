@@ -235,15 +235,10 @@ class MainActivity : Activity() {
         liveUpdaters.clear()
         pal = Theme.palette(this)
         val scrollY = if (keepScroll) scrollView?.scrollY ?: 0 else 0
-        window.statusBarColor = pal.bg
-        window.navigationBarColor = pal.bg
-        if (!pal.dark) {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = 0
-        }
+        // Window bars are styled AFTER setContentView below
+        // (v0.4.12): touching decorView before content exists can
+        // throw inside the framework on some phones and crash
+        // launch, where a Kotlin safe call cannot guard it.
 
         val root = FrameLayout(this)
         root.clipChildren = false
@@ -304,13 +299,25 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER)
         })
         header.addView(logoCircle)
+        // Titles column takes ALL remaining header width (weight
+        // 1), never wrap_content: with wrap width the column was
+        // measured to the subtitle's width on the phone and the
+        // title clipped to it ("MiraV" over SETTINGS, "MiraVol"
+        // over APPEARANCE, "Mira" over ALERTS, 2026-12-28
+        // screenshots). Full "MiraVolt" on every screen, one
+        // string, independent of subtitle length.
         val titles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
                 leftMargin = dp(10)
             }
         }
-        titles.addView(Ui.text(this, "MiraVolt", 20f, pal.text, bold = true))
+        titles.addView(
+            Ui.text(this, "MiraVolt", 20f, pal.text, bold = true).apply {
+                isSingleLine = true
+                layoutParams = LinearLayout.LayoutParams(-1, -2)
+            }
+        )
         titles.addView(
             Ui.text(
                 this, when (target) {
@@ -330,8 +337,9 @@ class MainActivity : Activity() {
                 }.uppercase(), 11f, pal.muted, mono = true
             ).apply {
                 letterSpacing = 0.08f
+                isSingleLine = true
                 height = dp(18)
-                layoutParams = LinearLayout.LayoutParams(-2, dp(18)).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, dp(18)).apply {
                     topMargin = dp(2)
                 }
             }
@@ -343,10 +351,94 @@ class MainActivity : Activity() {
         }
         root.addView(header, headerParams)
 
-        // Floating bottom dock, MiraHz exact: radius 36dp,
-        // height 72dp, NO filled accent pill. Radial glow + 28x5dp
-        // indicator slide between tabs (previous tab remembered in
-        // companion so the rebuilt dock animates from the old tab).
+        // Header collapse on scroll (v0.4.32, user order):
+        // scrolling down slides/fades/scales the header away,
+        // scrolling up (or back near the top) brings it back.
+        // Animated transition, never a snap: reversing scroll
+        // mid-animation cancels and re-aims from the CURRENT
+        // position with duration scaled to the remaining travel,
+        // so it turns around smoothly where it is. Respects the
+        // Motion setting / intensity and animator scale 0.
+        var headerHidden = false
+        var scrollAccumPx = 0
+        var lastScrollYPx = scrollY
+        fun setHeaderVisible(showIt: Boolean) {
+            if (showIt == !headerHidden) return
+            headerHidden = !showIt
+            val fullTravel = (header.height +
+                headerParams.topMargin + dp(12)).toFloat()
+                .coerceAtLeast(dp(112).toFloat())
+            val targetTy = if (showIt) 0f else -fullTravel
+            val targetAlpha = if (showIt) 1f else 0f
+            val targetScale = if (showIt) 1f else 0.96f
+            if (showIt) header.visibility = View.VISIBLE
+            header.animate().cancel()
+            val animScaleNow = try {
+                android.provider.Settings.Global.getFloat(
+                    contentResolver,
+                    android.provider.Settings.Global
+                        .ANIMATOR_DURATION_SCALE, 1f
+                )
+            } catch (_: Exception) { 1f }
+            val baseDur = Logic.dockDurationMs(pal.intensity, pal.motion)
+            val distanceFraction =
+                kotlin.math.abs(targetTy - header.translationY) /
+                    fullTravel
+            // Motion off (baseDur 0) = instant, like every other
+            // animation in the app — the +60 must not resurrect
+            // a 60ms animation for Motion-off users (Chowkidar
+            // round 1 FAIL).
+            val dur = if (animScaleNow == 0f || baseDur <= 0L) 0L
+                else Logic.headerAnimDurationMs(
+                    baseDur + 60L, distanceFraction)
+            if (dur <= 0L) {
+                header.translationY = targetTy
+                header.alpha = targetAlpha
+                header.scaleX = targetScale
+                header.scaleY = targetScale
+                header.visibility =
+                    if (showIt) View.VISIBLE else View.INVISIBLE
+                return
+            }
+            header.animate()
+                .translationY(targetTy)
+                .alpha(targetAlpha)
+                .scaleX(targetScale)
+                .scaleY(targetScale)
+                .setDuration(dur)
+                .setInterpolator(
+                    android.view.animation.DecelerateInterpolator(1.4f))
+                .withEndAction {
+                    if (headerHidden) header.visibility = View.INVISIBLE
+                }
+                .start()
+        }
+        sv.setOnScrollChangeListener { _, _, y, _, _ ->
+            val dy = y - lastScrollYPx
+            lastScrollYPx = y
+            if (dy != 0) {
+                scrollAccumPx =
+                    if ((dy > 0) == (scrollAccumPx > 0) ||
+                        scrollAccumPx == 0) scrollAccumPx + dy
+                    else dy
+                when (Logic.headerScrollDecision(
+                    scrollAccumPx, y, dp(28))) {
+                    1 -> { setHeaderVisible(false); scrollAccumPx = 0 }
+                    -1 -> { setHeaderVisible(true); scrollAccumPx = 0 }
+                }
+            }
+        }
+
+        // Floating bottom dock, NEW MiraHz reference (MainScreen
+        // MiraDock): 88dp container = 72dp dock (radius 36dp) at
+        // the bottom + 16dp above it holding a 26x5dp accent dash
+        // centred over the selected tab. NO filled pill. Tilted
+        // elliptical glow (alpha 0.34 light / 0.42 dark, stops
+        // 0/0.55/1, radiusX 74dp, tilt -8, scaleY 0.58) centred on
+        // the selected icon spills outside the dock and fades —
+        // no hard clip. Dash + glow slide together (previous tab
+        // remembered in companion so the rebuilt dock animates
+        // from the old tab).
         val tabs = listOf(
             Screen.HOME to (R.drawable.ic_tab_home to "Home"),
             Screen.HISTORY to (R.drawable.ic_tab_history to "History"),
@@ -360,17 +452,49 @@ class MainActivity : Activity() {
             Screen.USAGE -> 3
             else -> tabs.indexOfFirst { it.first == target }.coerceAtLeast(0)
         }
+        // 88dp wrap: dock surface 72dp at the bottom, dash space
+        // above it. clipChildren=false everywhere on this path so
+        // the glow spill and the dock shadow are never hard-cut.
         val dockFrame = FrameLayout(this).apply {
-            background = Ui.dockSurface(this@MainActivity, pal)
-            elevation = dp(2).toFloat()
-            translationZ = dp(10).toFloat()
             clipChildren = false
             clipToPadding = false
         }
-        val glow = DockGlowView(this, pal, tabs.size)
-        dockFrame.addView(glow, FrameLayout.LayoutParams(-1, -1))
+        val dockSurface = View(this).apply {
+            background = Ui.dockSurface(this@MainActivity, pal)
+            // Reference shadow: 5dp, text-colour ambient/spot at
+            // alpha 0.30 dark / 0.10 light, unclipped.
+            elevation = dp(5).toFloat()
+            if (Build.VERSION.SDK_INT >= 28) {
+                val shadow = Logic.withAlpha(
+                    pal.text, if (pal.dark) 77 else 26)
+                outlineAmbientShadowColor = shadow
+                outlineSpotShadowColor = shadow
+            }
+        }
+        dockFrame.addView(dockSurface, FrameLayout.LayoutParams(
+            -1, dp(72), Gravity.BOTTOM))
+        val glow = DockGlowView(this, pal, tabs.size).apply {
+            // Z-order: the dock surface carries elevation for its
+            // shadow, which lifts it above plain siblings — without
+            // a higher translationZ here and on the tab row, the
+            // opaque surface draws OVER the glow, dash and tabs
+            // (nav bar looked gone, 0.4.9). translationZ only, no
+            // elevation, so no extra shadow is cast.
+            translationZ = dp(6).toFloat()
+        }
+        // Negative margins give the spill real canvas beyond the
+        // 88dp container on every side (see DockGlowView).
+        dockFrame.addView(glow, FrameLayout.LayoutParams(-1, -1).apply {
+            setMargins(
+                -dp(DockGlowView.INSET_X_DP), -dp(DockGlowView.INSET_Y_DP),
+                -dp(DockGlowView.INSET_X_DP), -dp(DockGlowView.INSET_Y_DP)
+            )
+        })
         val dock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            // Above surface (elevation 5) and glow (translationZ 6);
+            // see glow comment — tabs must never hide under surface.
+            translationZ = dp(7).toFloat()
             clipChildren = false
             clipToPadding = false
             setPadding(dp(7), dp(7), dp(7), dp(7))
@@ -404,7 +528,10 @@ class MainActivity : Activity() {
             tab.addView(ImageView(this).apply {
                 setImageResource(label.first)
                 setColorFilter(
-                    if (selected) Logic.accentTextOn(pal.accent, pal.card, pal.text)
+                    if (selected) Logic.dockSelectedColor(
+                        pal.accent,
+                        Logic.accentTextOn(pal.accent, pal.dock, pal.text),
+                        pal.dark)
                     else pal.muted
                 )
                 layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
@@ -413,7 +540,10 @@ class MainActivity : Activity() {
             tab.addView(
                 Ui.text(
                     this, label.second, 10f,
-                    if (selected) Logic.accentTextOn(pal.accent, pal.card, pal.text)
+                    if (selected) Logic.dockSelectedColor(
+                        pal.accent,
+                        Logic.accentTextOn(pal.accent, pal.dock, pal.text),
+                        pal.dark)
                     else pal.muted,
                     bold = selected, gravity = Gravity.CENTER
                 ).apply {
@@ -424,8 +554,9 @@ class MainActivity : Activity() {
             )
             dock.addView(tab)
         }
-        dockFrame.addView(dock, FrameLayout.LayoutParams(-1, -1))
-        val dockParams = FrameLayout.LayoutParams(-1, dp(72)).apply {
+        dockFrame.addView(dock, FrameLayout.LayoutParams(
+            -1, dp(72), Gravity.BOTTOM))
+        val dockParams = FrameLayout.LayoutParams(-1, dp(88)).apply {
             setMargins(dp(20), 0, dp(20), dp(16))
             gravity = Gravity.BOTTOM
         }
@@ -509,6 +640,16 @@ class MainActivity : Activity() {
             insets
         }
         setContentView(root)
+        // Cosmetic window-bar styling, guarded: a colour failure
+        // must never take the whole app down.
+        try {
+            window.statusBarColor = pal.bg
+            window.navigationBarColor = pal.bg
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                if (!pal.dark) View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else 0
+        } catch (_: Exception) {
+        }
         root.requestApplyInsets()
         // Heavy-but-smooth screen transition (MiraHz): new content only
         // fades/rises, never two screens at once (no ghosting). Skipped
@@ -563,7 +704,7 @@ class MainActivity : Activity() {
         val history = Store.loadHistory(this)
         val sessions = Store.loadSessions(this)
         val design = Battery.designCapacityMah(this)
-        val healthEst = Logic.healthEstimate(sessions, design)
+        val healthEst = Logic.healthEstimate(sessions, design, history)
         val estimated = healthEst.estimatedMah
         val drain = Logic.drainStats(
             history.filter { it.t >= Notify.startOfToday() },
@@ -616,33 +757,63 @@ class MainActivity : Activity() {
         "MiraVolt ${info.versionName} ($code)"
     } catch (_: Exception) { "MiraVolt" }
 
-    /** Bento row: two half cards, 12dp gap, MiraHz radius/padding. */
-    private fun bentoRow(a: LinearLayout, b: LinearLayout): LinearLayout {
+    /**
+     * Two-column masonry (v0.4.33): left/right columns are
+     * independent, every card keeps its content height
+     * (wrap, never stretched), 12dp gaps only — no empty
+     * space under a shorter card like the old paired rows.
+     */
+    private fun masonryColumns(
+        leftCards: List<LinearLayout>, rightCards: List<LinearLayout>
+    ): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
             clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(-1, -2)
         }
-        a.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
-            rightMargin = dp(12); bottomMargin = dp(12)
+        fun column(cards: List<LinearLayout>, endMargin: Int): LinearLayout {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    rightMargin = dp(endMargin)
+                }
+            }
+            for (card in cards) col.addView(card)
+            return col
         }
-        b.layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
-            bottomMargin = dp(12)
-        }
-        row.addView(a); row.addView(b)
+        row.addView(column(leftCards, 12))
+        row.addView(column(rightCards, 0))
         return row
     }
 
-    // ---------- HOME (Bento Grid dashboard, v0.4.1) ----------
+    // ---------- HOME (reorganized v0.4.33, tweaked v0.4.34) ----------
+    // Importance order, no empty space: hero (with time left),
+    // Electric current graph full width right under the hero
+    // (user order v0.4.34), masonry session/health/overnight/
+    // app-usage | drain/die-by/last24/live (App usage moved to
+    // the left column v0.4.34 so no big empty space is left
+    // under Overnight), then temperature graph and Live
+    // details full width. No card/info/tap destination
+    // removed; Remaining merged into hero, health compact taps
+    // to full detail in History, cycles card lives there too.
     private fun buildHome(content: LinearLayout) {
         val snap = Battery.snapshot(this)
         lastLiveCharging = snap.charging
         val history = Store.loadHistory(this)
         val now = System.currentTimeMillis()
 
-        val ringCard = Ui.card(this, pal)
+        // Hero: level ring + chips + time left (was Remaining card).
+        val ringCard = Ui.card(this, pal, clickable = true)
         ringCard.gravity = Gravity.CENTER_HORIZONTAL
+        ringCard.minimumHeight = dp(48)
+        ringCard.setOnClickListener { show(Screen.HISTORY) }
+        Ui.pressPop(ringCard)
+        ringCard.contentDescription =
+            if (snap.charging) "Time to full, tap for details"
+            else "Remaining, tap for details"
         val ring = RingView(this, pal).apply {
             level = snap.level
             centerTop = snap.stateLabel
@@ -679,19 +850,174 @@ class MainActivity : Activity() {
             chipTemp.text = "%.1f °C".format(s2.tempC)
             chipPlug.text = s2.pluggedLabel
         }
+        ringCard.addView(heroTimeLeft(snap, history, now))
         content.addView(ringCard)
 
-        // Bento Grid (v0.4.1): hero ring full-width above; every
-        // previous Home card/stat kept, sorted into half/full bento
-        // tiles, tap targets unchanged.
-        val bentoLast24 = last24Card(snap, history, now)
-        val bentoRemaining = remainingCard(snap, history, now)
-        val bentoDieBy = dieByCard(snap, history, now)
-        val bentoSession = currentSessionCard(snap, history, now)
+        val liveDetails = liveDetailsCard(snap)
+        // Electric current on top (v0.4.34 user order): full
+        // width graph directly under the hero.
+        content.addView(electricCurrentCard(snap, history, now))
+        content.addView(Ui.groupTitle(this, pal, "Overview"))
+        content.addView(masonryColumns(
+            leftCards = listOf(
+                currentSessionCard(snap, history, now),
+                healthCompactCard(snap),
+                predictionCard(snap, history, clickable = true),
+                // App usage in the left column (v0.4.34): fills
+                // the space under Overnight, balances columns.
+                appUsageTeaserCard()
+            ),
+            rightCards = listOf(
+                drainCard(snap, history, now),
+                dieByCard(snap, history, now),
+                last24Card(snap, history, now),
+                liveCompactCard(snap) {
+                    liveDetails.requestRectangleOnScreen(
+                        android.graphics.Rect(
+                            0, 0, liveDetails.width, liveDetails.height
+                        ), false
+                    )
+                }
+            )
+        ))
+        content.addView(temperatureCard(snap, history, now))
+        content.addView(liveDetails)
+    }
 
-        // Live electrical card.
+    /**
+     * Time left inside the hero (v0.4.33, was the Remaining
+     * card): screen-on vs screen-off halves when discharging,
+     * time to full when charging. Same estimates as before.
+     */
+    private fun heroTimeLeft(
+        snap: Snapshot, history: List<Logic.Sample>, now: Long
+    ): LinearLayout {
+        val row = Ui.row(this).apply {
+            gravity = Gravity.TOP
+            setPadding(0, dp(10), 0, 0)
+        }
+        fun half(label: String, value: String): LinearLayout {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            col.addView(Ui.text(this, label, 13f, pal.muted,
+                gravity = Gravity.CENTER))
+            col.addView(Ui.text(this, value, 17f, pal.text, bold = true,
+                gravity = Gravity.CENTER))
+            return col
+        }
+        if (snap.charging) {
+            val rate = Logic.recentRatePerHour(history, now)
+            val mins = snap.timeToFullMs?.div(60000)
+                ?: Logic.minutesToTarget(snap.level, 100, rate)
+            val big = when {
+                snap.level >= 100 -> "Fully charged"
+                mins != null -> Logic.formatMinutes(mins)
+                else -> "Measuring"
+            }
+            row.addView(half("Time to full", big))
+            return row
+        }
+        val capacity = capacityForEstimates()
+        val drain = Logic.drainStats(
+            history.filter { it.t >= Notify.startOfToday() }, capacity
+        )
+        val instant = Logic.instantDrainPerHour(snap.currentMa, capacity)
+        fun left(ratePerHour: Float?, active: Boolean): String {
+            val r = ratePerHour
+                ?: instant?.takeIf { active == snap.screenOn }
+            return if (r != null && r > 0.05f)
+                Logic.formatMinutes((snap.level / r * 60f).toLong()) + " (est.)"
+            else "Measuring"
+        }
+        // Screen-off: today's idle, else last-24h idle estimate
+        // (labelled), Measuring only when neither exists.
+        val idle24 = Logic.idleDrainEstimate24h(history, now, capacity)
+            ?: instant?.takeIf { !snap.screenOn }
+        row.addView(half("Time left, screen on", left(drain.activePerHour, true)))
+        row.addView(half("Time left, screen off",
+            Logic.timeLeftText(snap.level, drain.idlePerHour, idle24)))
+        return row
+    }
+
+    /** Active / idle drain card (all previous rows kept). */
+    private fun drainCard(
+        snap: Snapshot, history: List<Logic.Sample>, now: Long
+    ): LinearLayout {
+        val today = history.filter { it.t >= Notify.startOfToday() }
+        val capacity = capacityForEstimates()
+        val drainToday = Logic.drainStats(today, capacity)
+        val sinceUnplug = samplesSinceUnplug(history)
+        val drainUnplug = Logic.drainStats(sinceUnplug, capacity)
+        val card = dashboardCard("Drain", Screen.HISTORY)
+        // Instant estimate from live current when history is too short,
+        // labelled est.; only for the state the phone is in right now.
+        val instant = if (!snap.charging)
+            Logic.instantDrainPerHour(snap.currentMa, capacity) else null
+        // Idle fallback: estimate from last-24h screen-off history when
+        // today / since-unplug has no screen-off data yet (v0.3.5).
+        val idleEst24h = Logic.idleDrainEstimate24h(history, now, capacity)
+        fun rate(v: Float?, active: Boolean): String = when {
+            v != null -> "%.1f %%/h".format(v)
+            !active && idleEst24h != null ->
+                "%.1f %%/h (est. from last 24h)".format(idleEst24h)
+            instant != null && active == snap.screenOn ->
+                "%.1f %%/h (est. from current)".format(instant)
+            else -> "Measuring"
+        }
+        card.addView(Ui.stackedLabelValue(this, pal, "Active drain (today)", rate(drainToday.activePerHour, true)))
+        card.addView(Ui.stackedLabelValue(this, pal, "Idle drain (today)", rate(drainToday.idlePerHour, false)))
+        card.addView(Ui.stackedLabelValue(this, pal, "Active drain (since unplug)", rate(drainUnplug.activePerHour, true)))
+        card.addView(Ui.stackedLabelValue(this, pal, "Idle drain (since unplug)", rate(drainUnplug.idlePerHour, false)))
+        card.addView(
+            Ui.stackedLabelValue(
+                this, pal, "Screen-on since unplug",
+                Logic.formatDuration(drainUnplug.screenOnMs)
+            )
+        )
+        val estSot = drainUnplug.estimatedTotalSotMs
+            ?: Logic.estimatedSotMs(drainToday.activePerHour ?: instant)
+        card.addView(
+            Ui.stackedLabelValue(
+                this, pal, "Est. total screen-on / charge",
+                estSot?.let { Logic.formatDuration(it) } ?: "Measuring"
+            )
+        )
+        return card
+    }
+
+    /**
+     * Compact Live (v0.4.33): current / power / temperature,
+     * live-updated; tap scrolls to Live details below.
+     */
+    private fun liveCompactCard(
+        snap: Snapshot, onTap: () -> Unit
+    ): LinearLayout {
+        val card = dashboardCard("Live", Screen.HISTORY)
+        card.setOnClickListener { onTap() }
+        card.contentDescription = "Live, tap for details below"
+        fun stackedLive(label: String, initial: String, update: (Snapshot) -> String) {
+            val col = Ui.stackedLabelValue(this, pal, label, initial)
+            card.addView(col)
+            val valueView = col.getChildAt(1) as TextView
+            liveUpdaters.add { s2 -> valueView.text = update(s2) }
+        }
+        fun maText(s2: Snapshot) = s2.currentMa?.let { "${abs(it)} mA" }
+            ?: "Measuring"
+        stackedLive("Current", maText(snap)) { maText(it) }
+        stackedLive("Power", wattsText(snap)) { wattsText(it) }
+        stackedLive("Temperature", "%.1f °C".format(snap.tempC)) {
+            "%.1f °C".format(it.tempC)
+        }
+        return card
+    }
+
+    /** Full Live detail card (every previous Live row kept). */
+    private fun liveDetailsCard(snap: Snapshot): LinearLayout {
         val live = Ui.card(this, pal)
-        live.addView(Ui.cardTitle(this, pal, "Live"))
+        live.addView(Ui.cardTitle(this, pal, "Live details"))
         live.addView(Ui.spacer(this, 8))
         fun heatColor(level: Int) = when (level) {
             3, 2 -> pal.danger
@@ -759,75 +1085,71 @@ class MainActivity : Activity() {
             snap.chargeCounterMah?.let { "$it mAh" } ?: "— (not reported)"
         ) { it.chargeCounterMah?.let { mah -> "$mah mAh" } ?: "— (not reported)" }
         val designMah = Battery.designCapacityMah(this)
-        val estMah = Logic.healthEstimate(Store.loadSessions(this), designMah)
+        val estMah = Logic.healthEstimate(
+            Store.loadSessions(this), designMah, Store.loadHistory(this))
             .estimatedMah?.toInt()?.takeIf { it in 500..20000 } ?: designMah
         fun preciseText(s2: Snapshot) =
             Logic.precisePercent(s2.chargeCounterMah, estMah, s2.level, designMah)
-                ?.let { "%.2f%% (estimate from charge counter)".format(it) }
+                ?.let { "%.1f%% (charge counter / capacity, est.)".format(it) }
                 ?: "Not available on this device"
-        liveLabelValue(live, "Precise level", preciseText(snap)) { preciseText(it) }
-        val bentoElectric = electricCurrentCard(snap, history, now)
-        val bentoTemp = temperatureCard(snap, history, now)
+        liveLabelValue(live, "Counter level", preciseText(snap)) { preciseText(it) }
+        return live
+    }
 
-        // Active / idle drain card.
-        val today = history.filter { it.t >= Notify.startOfToday() }
-        val capacity = capacityForEstimates()
-        val drainToday = Logic.drainStats(today, capacity)
-        val sinceUnplug = samplesSinceUnplug(history)
-        val drainUnplug = Logic.drainStats(sinceUnplug, capacity)
-        val drainCard = Ui.card(this, pal)
-        drainCard.addView(Ui.cardTitle(this, pal, "Drain"))
-        drainCard.addView(Ui.spacer(this, 8))
-        // Instant estimate from live current when history is too short,
-        // labelled est.; only for the state the phone is in right now.
-        val instant = if (!snap.charging)
-            Logic.instantDrainPerHour(snap.currentMa, capacity) else null
-        // Idle fallback: estimate from last-24h screen-off history when
-        // today / since-unplug has no screen-off data yet (v0.3.5).
-        val idleEst24h = Logic.idleDrainEstimate24h(history, now, capacity)
-        fun rate(v: Float?, active: Boolean): String = when {
-            v != null -> "%.1f %%/h".format(v)
-            !active && idleEst24h != null ->
-                "%.1f %%/h (est. from last 24h)".format(idleEst24h)
-            instant != null && active == snap.screenOn ->
-                "%.1f %%/h (est. from current)".format(instant)
-            else -> "Measuring"
+    /**
+     * Compact Battery health (v0.4.33): % + quality, mAh of
+     * design, cycles + source. Tap -> History full detail
+     * (healthCard compact=false + cycles card there).
+     */
+    private fun healthCompactCard(snap: Snapshot): LinearLayout {
+        val card = dashboardCard("Battery health", Screen.HISTORY)
+        val design = Battery.designCapacityMah(this)
+        val sessions = Store.loadSessions(this)
+        val history = Store.loadHistory(this)
+        val healthEst = Logic.healthEstimate(sessions, design, history)
+        val totalCharged = Store.prefs(this).getFloat("total_charged_mah", 0f)
+        val estimated = healthEst.estimatedMah
+        if (design <= 0) {
+            card.addView(Ui.text(this,
+                "Design capacity unknown on this device. Tap for " +
+                    "full detail and to set it.",
+                14f, pal.muted))
+        } else if (estimated == null) {
+            card.addView(Ui.text(this, "Learning…", 30f, pal.text, bold = true))
+            card.addView(Ui.text(this,
+                "Health needs more charge/discharge sessions. " +
+                    "Tap for full detail.",
+                13f, pal.muted))
+            card.addView(Ui.stackedLabelValue(this, pal, "Design capacity",
+                "$design mAh (${Battery.designCapacitySource(this)})"))
+        } else {
+            val health = Logic.healthPercent(estimated, design)
+            card.addView(Ui.text(this, "%.0f%%".format(health),
+                34f, Logic.accentTextOn(pal.accent, pal.card, pal.text),
+                bold = true))
+            Logic.healthQuality(health)?.let { quality ->
+                card.addView(Ui.chip(this, pal, quality, pal.accent))
+                card.addView(Ui.spacer(this, 6))
+            }
+            card.addView(RangeBarView(this, pal, 0, health.toInt(), pal.accent))
+            card.addView(Ui.spacer(this, 6))
+            card.addView(Ui.stackedLabelValue(this, pal, "Estimated capacity",
+                "${estimated.toInt()} mAh of $design mAh design"))
         }
-        drainCard.addView(Ui.labelValue(this, pal, "Active drain (today)", rate(drainToday.activePerHour, true)))
-        drainCard.addView(Ui.labelValue(this, pal, "Idle drain (today)", rate(drainToday.idlePerHour, false)))
-        drainCard.addView(Ui.labelValue(this, pal, "Active drain (since unplug)", rate(drainUnplug.activePerHour, true)))
-        drainCard.addView(Ui.labelValue(this, pal, "Idle drain (since unplug)", rate(drainUnplug.idlePerHour, false)))
-        drainCard.addView(
-            Ui.labelValue(
-                this, pal, "Screen-on since unplug",
-                Logic.formatDuration(drainUnplug.screenOnMs)
-            )
-        )
-        val estSot = drainUnplug.estimatedTotalSotMs
-            ?: Logic.estimatedSotMs(drainToday.activePerHour ?: instant)
-        drainCard.addView(
-            Ui.labelValue(
-                this, pal, "Est. total screen-on / charge",
-                estSot?.let { Logic.formatDuration(it) } ?: "Measuring"
-            )
-        )
-        // Assemble bento: half tiles paired, wide stats full-width.
-        content.addView(Ui.groupTitle(this, pal, "Overview"))
-        content.addView(bentoRow(bentoRemaining, bentoDieBy))
-        content.addView(bentoLast24)
-        content.addView(bentoRow(bentoSession, bentoTemp))
-        content.addView(bentoElectric)
-        content.addView(bentoRow(drainCard, healthCard(compact = true)))
-        content.addView(cyclesCard(snap))
-        content.addView(predictionCard(snap, history))
-        content.addView(appUsageTeaserCard())
-        content.addView(live)
+        val cyc = Logic.resolveCycles(snap.cycleCount,
+            snap.shizukuCycleCount,
+            if (design > 0 && totalCharged > 0f)
+                Logic.cycleCount(totalCharged, design) else null)
+        card.addView(Ui.stackedLabelValue(this, pal, "Charge cycles",
+            "${cyc.text} (${cyc.source})"))
+        return card
     }
 
     /** Capacity used for estimates: trusted health estimate, else design. */
     private fun capacityForEstimates(): Int {
         val design = Battery.designCapacityMah(this)
-        val est = Logic.healthEstimate(Store.loadSessions(this), design)
+        val est = Logic.healthEstimate(
+            Store.loadSessions(this), design, Store.loadHistory(this))
             .estimatedMah?.toInt()
         return if (est != null && est in 500..20000 &&
             (design <= 0 || est >= design * 0.6f)
@@ -862,26 +1184,22 @@ class MainActivity : Activity() {
                 14f, pal.muted))
             return card
         }
-        val row = Ui.row(this)
-        fun half(label: String, value: String, color: Int): LinearLayout {
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-            }
-            col.addView(Ui.text(this, label, 13f, pal.muted))
-            col.addView(Ui.text(this, value, 28f, color, bold = true))
-            return col
+        // Half-width card (v0.4.33): Used/Charged stacked so the
+        // big percents never crowd or cut.
+        fun stacked(label: String, value: String, color: Int) {
+            card.addView(Ui.text(this, label, 13f, pal.muted))
+            card.addView(Ui.text(this, value, 28f, color, bold = true).apply {
+                setPadding(0, 0, 0, dp(6))
+            })
         }
-        row.addView(half("Used", "-${d.usedPercent}%", pal.danger))
-        row.addView(half("Charged", "+${d.chargedPercent}%", pal.success))
-        card.addView(row)
+        stacked("Used", "-${d.usedPercent}%", pal.danger)
+        stacked("Charged", "+${d.chargedPercent}%", pal.success)
         card.addView(Ui.spacer(this, 8))
         card.addView(RangeBarView(this, pal, 0, snap.level, pal.accent))
         val times = Ui.row(this)
         times.addView(Ui.text(this, fmtTime(d.windowStartMs), 12f, pal.muted).apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
-        times.addView(Ui.text(this, "Last 24h", 12f, pal.muted))
         times.addView(Ui.text(this, fmtTime(now), 12f, pal.muted, gravity = Gravity.END)
             .apply { layoutParams = LinearLayout.LayoutParams(0, -2, 1f) })
         card.addView(times)
@@ -892,56 +1210,6 @@ class MainActivity : Activity() {
         return card
     }
 
-    private fun remainingCard(
-        snap: Snapshot, history: List<Logic.Sample>, now: Long
-    ): LinearLayout {
-        val card = dashboardCard(
-            if (snap.charging) "Time to full" else "Remaining", Screen.HISTORY
-        )
-        val rate = Logic.recentRatePerHour(history, now)
-        val mins = if (snap.charging) {
-            snap.timeToFullMs?.div(60000) ?: Logic.minutesToTarget(snap.level, 100, rate)
-        } else Logic.minutesToTarget(snap.level, 0, rate)
-        val big = when {
-            snap.charging && snap.level >= 100 -> "Fully charged"
-            mins != null -> Logic.formatMinutes(mins)
-            else -> "Measuring"
-        }
-        card.addView(Ui.text(this, big, 30f, pal.text, bold = true))
-        card.addView(Ui.text(this, estimateText(snap, history, now), 13f, pal.muted))
-        if (!snap.charging) {
-            // Time left if screen stays on vs off, from drain rates.
-            val capacity = capacityForEstimates()
-            val drain = Logic.drainStats(
-                history.filter { it.t >= Notify.startOfToday() }, capacity
-            )
-            val instant = Logic.instantDrainPerHour(snap.currentMa, capacity)
-            fun left(ratePerHour: Float?, active: Boolean): String {
-                val r = ratePerHour
-                    ?: instant?.takeIf { active == snap.screenOn }
-                return if (r != null && r > 0.05f)
-                    Logic.formatMinutes((snap.level / r * 60f).toLong()) + " (est.)"
-                else "Measuring"
-            }
-            card.addView(Ui.spacer(this, 4))
-            // Half bento tile: label above, value below, full text.
-            fun stacked(label: String, value: String) {
-                card.addView(Ui.text(this, label, 13f, pal.muted))
-                card.addView(Ui.text(this, value, 15f, pal.text, bold = true).apply {
-                    setPadding(0, 0, 0, dp(6))
-                })
-            }
-            stacked("Time left, screen on", left(drain.activePerHour, true))
-            // Screen-off: today's idle, else last-24h idle estimate
-            // (labelled), Measuring only when neither exists.
-            val idle24 = Logic.idleDrainEstimate24h(history, now, capacity)
-                ?: instant?.takeIf { !snap.screenOn }
-            stacked("Time left, screen off",
-                Logic.timeLeftText(snap.level, drain.idlePerHour, idle24))
-        }
-        return card
-    }
-
     private fun currentSessionCard(
         snap: Snapshot, history: List<Logic.Sample>, now: Long
     ): LinearLayout {
@@ -949,7 +1217,8 @@ class MainActivity : Activity() {
         val start = Notify.periodStartMs(this, snap, history, now)
         val samples = history.filter { it.t in start..now } +
             Logic.Sample(now, snap.level, snap.charging, snap.tempC,
-                snap.screenOn, snap.chargeCounterMah, snap.watts)
+                snap.screenOn, snap.chargeCounterMah, snap.watts,
+                snap.voltageMv, snap.voltageApprox)
         val period = Logic.periodStats(
             samples, start, now, snap.charging, capacityForEstimates()
         )
@@ -961,12 +1230,12 @@ class MainActivity : Activity() {
         } ?: "Measuring"
         card.addView(Ui.text(this, label, 13f, pal.muted))
         card.addView(Ui.text(this, big, 30f, pal.text, bold = true))
-        card.addView(Ui.labelValue(this, pal, "Total time",
+        card.addView(Ui.stackedLabelValue(this, pal, "Total time",
             Logic.formatDurationShort(period.durationMs)))
         if (snap.charging) {
-            card.addView(Ui.labelValue(this, pal, "Charging speed",
+            card.addView(Ui.stackedLabelValue(this, pal, "Charging speed",
                 "${Logic.chargingSpeedLabel(snap.watts)} • ${wattsText(snap)}"))
-            card.addView(Ui.labelValue(this, pal, "Charger type", snap.pluggedLabel))
+            card.addView(Ui.stackedLabelValue(this, pal, "Charger type", snap.pluggedLabel))
         }
         val total = period.screenOnMs + period.screenOffMs
         if (total > 0) {
@@ -974,10 +1243,12 @@ class MainActivity : Activity() {
                 period.screenOnMs.toFloat() / total, pal.accent))
             card.addView(Ui.spacer(this, 4))
         }
-        card.addView(Ui.labelValue(this, pal, "Screen on",
-            Logic.formatDurationShort(period.screenOnMs)))
-        card.addView(Ui.labelValue(this, pal, "Screen off",
-            Logic.formatDurationShort(period.screenOffMs)))
+        card.addView(Ui.stackedLabelValue(this, pal, "Screen on",
+            Logic.screenSplitValue(period.screenOnMs,
+                period.screenOnPercent, period.screenOnMah)))
+        card.addView(Ui.stackedLabelValue(this, pal, "Screen off",
+            Logic.screenSplitValue(period.screenOffMs,
+                period.screenOffPercent, period.screenOffMah)))
         return card
     }
 
@@ -1081,7 +1352,7 @@ class MainActivity : Activity() {
         ))
         topRow.addView(topTexts)
         card.addView(topRow)
-        card.addView(Ui.labelValue(this, pal, "Screen time today",
+        card.addView(Ui.stackedLabelValue(this, pal, "Screen time today",
             Logic.formatDuration(byPackage.sumOf { it.value })))
         return card
     }
@@ -1141,7 +1412,7 @@ class MainActivity : Activity() {
         val design = Battery.designCapacityMah(this)
         val sessions = Store.loadSessions(this)
         val history = Store.loadHistory(this)
-        val healthEst = Logic.healthEstimate(sessions, design)
+        val healthEst = Logic.healthEstimate(sessions, design, history)
         val totalCharged = Store.prefs(this).getFloat("total_charged_mah", 0f)
 
         // Last full charge.
@@ -1177,19 +1448,22 @@ class MainActivity : Activity() {
             card.addView(Ui.labelValue(this, pal, "Design capacity",
                 "$design mAh (${Battery.designCapacitySource(this)})"))
             val estimated = healthEst.estimatedMah
-            val confidence = Logic.healthConfidence(
-                healthEst.validSessions, healthEst.totalPercentCharged
-            )
+            val confidence = healthEst.confidenceLabel
             if (estimated == null) {
                 card.addView(Ui.labelValue(this, pal, "Estimated capacity", "Learning…"))
                 card.addView(Ui.labelValue(this, pal, "Confidence", confidence))
+                card.addView(Ui.labelValue(this, pal, "Sources",
+                    healthEst.sourcesText))
+                card.addView(Ui.labelValue(this, pal, "Voltage check",
+                    healthEst.voltageCheckLabel
+                        .removePrefix("Voltage check ")))
                 card.addView(Ui.text(this,
-                    "Charge by at least 20% in one session so MiraVolt can estimate " +
-                        "real capacity. Sessions implying a capacity far from the " +
-                        "design value are excluded as measurement errors, and a " +
-                        "result under 60% of design needs 3 agreeing sessions " +
-                        "before it is trusted. " +
-                        "(${healthEst.validSessions} valid sessions so far)",
+                    "Health needs at least 2 sources before a number is shown " +
+                        "(one session alone never sets it). Sources: a 20%+ " +
+                        "charging session, a 20%+ discharge run, or the " +
+                        "charge counter at 100%. Results far from design " +
+                        "(under 60% or over 110%) need 3 agreeing sources. " +
+                        "No Shizuku needed; estimate only.",
                     13f, pal.muted))
             } else {
                 val health = Logic.healthPercent(estimated, design)
@@ -1212,20 +1486,24 @@ class MainActivity : Activity() {
                     "${estimated.toInt()} mAh of $design mAh design"))
                 card.addView(Ui.labelValue(this, pal, "Confidence",
                     "$confidence (estimated)"))
-                Logic.healthRangeText(healthEst.points, design)?.let {
+                card.addView(Ui.labelValue(this, pal, "Sources",
+                    healthEst.sourcesText))
+                card.addView(Ui.labelValue(this, pal, "Voltage check",
+                    healthEst.voltageCheckLabel
+                        .removePrefix("Voltage check ")))
+                (Logic.healthRangeText(healthEst, design)
+                    ?: Logic.healthRangeText(healthEst.points, design))?.let {
                     card.addView(Ui.labelValue(this, pal, "Health range", it))
                 }
                 Logic.healthTrendText(healthEst.points, design)?.let {
                     card.addView(Ui.labelValue(this, pal, "Health trend", it))
                 }
                 card.addView(Ui.text(this,
-                    "Based on ${healthEst.validSessions} sessions with " +
-                        "${healthEst.totalPercentCharged}% charged for " +
-                        "${"%.0f".format(healthEst.totalMahCharged)} mAh total " +
-                        "(moving average of last 5 valid sessions; valid = 20%+ charged, " +
-                        "implied capacity within 30–130% of design, and under 60% " +
-                        "needs 3 agreeing sessions). " +
-                        "Estimate, not a lab measurement.",
+                    "Weighted estimate from ${healthEst.sourcesText}: bigger " +
+                        "charge/discharge spans weigh more, the 100% counter " +
+                        "weighs most. Capacity must sit within 30–130% of " +
+                        "design; under 60% or over 110% needs 3 agreeing " +
+                        "sources. Estimate, not a lab measurement.",
                     13f, pal.muted))
             }
         }
@@ -1478,14 +1756,14 @@ class MainActivity : Activity() {
                     .setMessage(
                         "${fmtDateTime(s.start)} to ${fmtDateTime(s.end)}\n" +
                         "${s.startLevel}% to ${s.endLevel}% (+${s.gained}%)\n" +
-                        "${"%.0f".format(s.chargeMah)} mAh • speed ${"%.1f".format(s.speedPerHour)} %/h\n" +
+                        "speed ${"%.1f".format(s.speedPerHour)} %/h • ${"%.0f".format(s.chargeMah)} mAh\n" +
                         "Peak ${"%.1f".format(s.peakWatts)} W • peak ${"%.1f".format(s.peakTempC)}°C\n" +
                         "Score ${Logic.chargeScore(s)}/100 • wear ${"%.3f".format(wear)} cycles")
                     .setPositiveButton("OK", null).showStyled()
             }
             entries.add(Entry(s.end, card))
         }
-        for (d in Logic.dischargePeriods(history)) {
+        for (d in Logic.dischargePeriods(history, design)) {
             val card = Ui.card(this, pal, clickable = true)
             val head = Ui.row(this)
             val title = Ui.text(this, "Used for ${Logic.formatDuration(d.durationMs)}",
@@ -1616,6 +1894,9 @@ class MainActivity : Activity() {
 
         content.addView(heatmapCard(history))
         content.addView(weeklyCard(history, sessions))
+        // v0.4.33: big cycles card moved here with the full
+        // health detail (Home health is compact, tap lands here).
+        content.addView(cyclesCard(Battery.snapshot(this)))
         content.addView(healthCard(compact = false))
         timelineSection(content)
     }
@@ -2510,7 +2791,7 @@ class MainActivity : Activity() {
                 recentRow.addView(View(this).apply {
                     background = Ui.rounded(colour, 14f, this@MainActivity)
                         .apply { setStroke(dp(1), pal.outline) }
-                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
                         .apply { rightMargin = dp(8) }
                     isClickable = true
                     contentDescription =
@@ -3746,10 +4027,18 @@ class MainActivity : Activity() {
     }
 
     // ---------- SMART (v0.2) ----------
-    private fun predictionCard(snap: Snapshot, history: List<Logic.Sample>): LinearLayout {
-        val card = Ui.card(this, pal)
-        card.addView(Ui.cardTitle(this, pal, "Overnight prediction"))
-        card.addView(Ui.spacer(this, 6))
+    private fun predictionCard(
+        snap: Snapshot, history: List<Logic.Sample>,
+        clickable: Boolean = false
+    ): LinearLayout {
+        // Home half card taps to Smart (v0.4.33); Smart's own
+        // copy stays plain. Rows stacked in both, values wrap.
+        val card = if (clickable)
+            dashboardCard("Overnight prediction", Screen.SMART)
+        else Ui.card(this, pal).also {
+            it.addView(Ui.cardTitle(this, pal, "Overnight prediction"))
+            it.addView(Ui.spacer(this, 6))
+        }
         val idle = SmartLogic.idleEstimate(history)
         val tzOffset = java.util.TimeZone.getDefault()
             .getOffset(System.currentTimeMillis()).toLong()
@@ -3759,13 +4048,13 @@ class MainActivity : Activity() {
         val pred = SmartLogic.predictMorning(snap.level, snap.charging, idle, hours)
         if (pred.morningLevel != null) {
             card.addView(
-                Ui.labelValue(
+                Ui.stackedLabelValue(
                     this, pal, "By ${Logic.formatWakeTime(Store.wakeHour(this), Store.wakeMinute(this))} (estimate)",
                     "~${pred.morningLevel}% left"
                 )
             )
             card.addView(
-                Ui.labelValue(
+                Ui.stackedLabelValue(
                     this, pal, "Idle drain used",
                     "%.1f %%/h • confidence %s".format(idle.perHour ?: 0f, pred.confidence)
                 )
@@ -4021,7 +4310,8 @@ class MainActivity : Activity() {
     private fun buildPassport(content: LinearLayout) {
         val design = Battery.designCapacityMah(this)
         val sessions = Store.loadSessions(this)
-        val healthEst = Logic.healthEstimate(sessions, design)
+        val healthEst = Logic.healthEstimate(
+            sessions, design, Store.loadHistory(this))
         val estimated = healthEst.estimatedMah
         val healthPct = if (estimated != null && design > 0)
             Logic.healthPercent(estimated, design) else null
@@ -4039,7 +4329,8 @@ class MainActivity : Activity() {
         val snapP = Battery.snapshot(this)
         val realCycles = Logic.resolveCycles(snapP.cycleCount,
             snapP.shizukuCycleCount, cycles)
-        val rangeText = Logic.healthRangeText(healthEst.points, design)
+        val rangeText = Logic.healthRangeText(healthEst, design)
+            ?: Logic.healthRangeText(healthEst.points, design)
         val trendText = Logic.healthTrendText(healthEst.points, design)
         val ageEstText = Logic.batteryAgeEstimateText(
             realCycles.text.toFloatOrNull(), healthPct)
@@ -4047,6 +4338,9 @@ class MainActivity : Activity() {
             healthEst.points, design, realCycles.text.toFloatOrNull())
         val calibLastP = Store.calibrationLastMs(this)
         val passportExtra = listOfNotNull(
+            "Confidence: ${healthEst.confidenceLabel} (estimated)",
+            "Sources: ${healthEst.sourcesText}",
+            healthEst.voltageCheckLabel,
             rangeText?.let { "Health range: $it" },
             trendText?.let { "Health trend: $it" },
             "Design capacity source: ${Battery.designCapacitySource(this)}",
@@ -4100,6 +4394,12 @@ class MainActivity : Activity() {
             card.addView(Ui.labelValue(this, pal, "Battery age",
                 "$ageDays days"))
         }
+        card.addView(Ui.labelValue(this, pal, "Confidence",
+            "${healthEst.confidenceLabel} (estimated)"))
+        card.addView(Ui.labelValue(this, pal, "Sources",
+            healthEst.sourcesText))
+        card.addView(Ui.labelValue(this, pal, "Voltage check",
+            healthEst.voltageCheckLabel.removePrefix("Voltage check ")))
         card.addView(Ui.labelValue(this, pal, "Sessions measured",
             "${healthEst.validSessions}"))
         rangeText?.let { card.addView(Ui.labelValue(this, pal, "Health range", it)) }
@@ -4631,7 +4931,8 @@ class MainActivity : Activity() {
         )
         var y = 132f
         val design = Battery.designCapacityMah(this)
-        val healthEst = Logic.healthEstimate(Store.loadSessions(this), design)
+        val healthEst = Logic.healthEstimate(
+            Store.loadSessions(this), design, Store.loadHistory(this))
         val passport = Logic.passportText(
             if (healthEst.estimatedMah != null && design > 0)
                 Logic.healthPercent(healthEst.estimatedMah, design) else null,
@@ -4707,27 +5008,36 @@ class MainActivity : Activity() {
             try {
                 when (requestCode) {
                     REQ_EXPORT_JSON -> {
-                        resolver.openOutputStream(uri)?.use {
-                            it.write(Store.exportBackup(app).toByteArray())
-                        }
+                        // Null stream = nothing written; never toast
+                        // success for a file that does not exist.
+                        val out = resolver.openOutputStream(uri)
+                            ?: throw java.io.IOException("could not open file")
+                        out.use { it.write(Store.exportBackup(app).toByteArray()) }
                         runOnUiThread { toast("Backup exported") }
                     }
                     REQ_EXPORT_CSV -> {
-                        resolver.openOutputStream(uri)?.use {
-                            it.write(Store.exportCsv(app).toByteArray())
-                        }
+                        val out = resolver.openOutputStream(uri)
+                            ?: throw java.io.IOException("could not open file")
+                        out.use { it.write(Store.exportCsv(app).toByteArray()) }
                         runOnUiThread { toast("CSV exported") }
                     }
                     REQ_EXPORT_PDF -> {
-                        resolver.openOutputStream(uri)?.use { out ->
-                            writeReportPdf(out)
-                        }
+                        val out = resolver.openOutputStream(uri)
+                            ?: throw java.io.IOException("could not open file")
+                        out.use { writeReportPdf(it) }
                         runOnUiThread { toast("PDF report exported") }
                     }
                     REQ_IMPORT -> {
+                        // Bounded read (v0.4.11): a huge picked file
+                        // must not OOM the import. Real backups are
+                        // a few MB; 16M chars is generous headroom.
                         val text = resolver.openInputStream(uri)
-                            ?.bufferedReader()?.readText() ?: ""
-                        val error = Store.importBackup(app, text)
+                            ?.bufferedReader()?.use {
+                                Logic.readBoundedText(it, 16_000_000)
+                            }
+                        val error = if (text == null)
+                            "Backup file is too large — nothing was restored"
+                        else Store.importBackup(app, text)
                         runOnUiThread {
                             if (error == null) {
                                 // Restored Service ON/OFF applies immediately.

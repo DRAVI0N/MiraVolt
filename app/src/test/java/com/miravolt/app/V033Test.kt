@@ -131,12 +131,14 @@ class V033Test {
         )
         assertTrue(three.estimatedMah != null)
         assertEquals(3, three.validSessions)
-        // A normal session alongside one suspect: suspect excluded.
+        // A normal session alongside one suspect: suspect excluded,
+        // and the single remaining source does not set health (v0.4.9).
         val mixed = Logic.healthEstimate(
             listOf(sess(1, 36, 1141f), sess(2, 50, 3500f)), designMah = 7500
         )
-        assertEquals(7000f, mixed.estimatedMah!!, 0.1f)
+        assertNull(mixed.estimatedMah)
         assertEquals(1, mixed.validSessions)
+        assertEquals(1, mixed.sourceCount)
     }
 
     @Test
@@ -162,10 +164,11 @@ class V033Test {
     @Test
     fun healthConfidenceLabels() {
         assertEquals("Learning", Logic.healthConfidence(0, 0))
-        assertEquals("Approximate", Logic.healthConfidence(1, 36))
+        assertEquals("Learning", Logic.healthConfidence(1, 36))
         assertEquals("Estimated", Logic.healthConfidence(2, 90))
         assertEquals("Estimated", Logic.healthConfidence(5, 150))
-        assertEquals("Verified", Logic.healthConfidence(5, 220))
+        assertEquals("Estimated", Logic.healthConfidence(5, 220))
+        assertEquals("Verified", Logic.healthConfidence(5, 320))
         assertEquals("Verified", Logic.healthConfidence(8, 400))
     }
 

@@ -1,5 +1,870 @@
 # MiraVolt changelog
 
+## v0.4.34 (2026-12-28) — Electric current on top, App usage left
+versionCode 46. No internet permission, no new permissions.
+Every existing option, setting, info row and history kept.
+281 unit tests pass (4 new V0434 placement tests).
+TESTKEY signed build; sign with your own key before
+installing over an own-key build. Not phone-tested.
+
+- Change, Home card placement (user order from the 0.4.33
+  screenshot, big empty space under Overnight prediction):
+  Electric current graph card moved to the top, full width
+  directly under the hero. App usage moved from the right
+  column into the left column under Overnight prediction.
+- Final Home order: hero (level + time left), Electric
+  current, then masonry left Current session / Battery
+  health (compact) / Overnight prediction / App usage
+  beside right Drain / Die-by / Last 24 hours / Live
+  (compact), then Battery temperature graph and Live
+  details full width. Four cards per column, balanced.
+- Nothing else changed: header full "MiraVolt" + scroll
+  collapse animation, %/h-first lines, titles wrap never
+  cut, all tap destinations same.
+
+## v0.4.33 (2026-12-28) — Home cards reorganized, no empty space
+versionCode 45. No internet permission, no new permissions.
+Every existing option, setting, info row and history kept.
+277 unit tests pass (7 new V0433 layout/order/title/no-loss).
+TESTKEY signed build; sign with your own key before
+installing over an own-key build. Not phone-tested.
+
+- Change, Home importance order (user-approved preview):
+  hero full width (level %, state/temp/plugged chips, Time
+  left screen on/off inside hero — Remaining card merged
+  in, tap still opens History; charging shows Time to
+  full), then two-column masonry: Current session /
+  Battery health (compact) / Overnight prediction beside
+  Drain / Die-by / Last 24 hours / Live (compact mA, W,
+  temp) / App usage, then Electric current graph, Battery
+  temperature graph and Live details full width.
+- Fix, empty space: paired rows stretched to the taller
+  card (gap under Drain beside long Battery health).
+  Masonry columns are independent, cards keep content
+  height, 12dp gaps only.
+- Fix, cut titles ("Current sess...", "Battery tem..."):
+  card titles were single-line ellipsized; they now take
+  remaining width and wrap to 2 lines, full name always.
+- Battery health compact on Home: %, quality label, mAh
+  of design, cycles + source; tap opens History full
+  health detail (big cycles card moved there with it).
+  Live compact tap scrolls to Live details (voltage,
+  technology, counter level, health system, plugged,
+  charge remaining, heat advice all kept below).
+- Half-card rows stacked (label above, value below) so
+  rate-first session lines and drain estimates wrap in
+  full instead of squeezing. Header full "MiraVolt",
+  scroll collapse/expand and notification %/h-first
+  unchanged from 0.4.32. Glass trial still default off.
+
+## v0.4.32 (2026-12-28) — header title full + scroll collapse, %/h first
+versionCode 44. No internet permission, no new permissions.
+Every existing option, setting and history kept. 270 unit
+tests pass (6 new V0432; V048/V032 order asserts updated).
+TESTKEY signed build; sign with your own key before
+installing over an own-key build. Not phone-tested.
+
+- Fix, header title clipped to subtitle width (2026-12-28
+  18:06 screenshots: "MiraV" over SETTINGS, "MiraVol" over
+  APPEARANCE, "Mira" over ALERTS): titles column was
+  wrap_content and measured to the subtitle. It now takes
+  all remaining header width (weight 1), title single-line
+  full width — full "MiraVolt", one string, every screen,
+  independent of subtitle length. Header look otherwise
+  unchanged (no 0.4.30 opaque/scrim).
+- New, header collapse on scroll: scrolling down slides,
+  fades and slightly scales the header away; scrolling up
+  or back near the top brings it back. Animated transition
+  (Decelerate, Motion/intensity respected, animator scale
+  0 = instant); reversing scroll mid-animation re-aims
+  from the current position with duration scaled to the
+  remaining travel, so it turns around smoothly.
+- Change, rate first (user-approved preview): Screen
+  on/off lines now "6.7%/h • 2h 47m • 18.8% (1336 mAh)"
+  in notification and in-app Current session card (shared
+  screenSplitValue). Charging line rate first too:
+  "Charged: 24.5%/h • +4.5% (339 mAh) in 11m since
+  plug-in"; session dialog speed first. No honest rate =
+  line starts with time/percent, no empty slot or double
+  separator.
+
+## v0.4.31 (2026-12-28) — header revert to v0.4.29
+versionCode 43. No internet permission, no new permissions.
+Every existing option, setting and history kept. TESTKEY
+signed build; sign with your own key before installing over
+an own-key build. Not phone-tested.
+
+- Revert: the v0.4.30 header overlap fix (opaque top scrim,
+  always-opaque dockSurface header, measured content
+  padding) clipped the header title to "MiraV" on the
+  phone (2026-12-28 16:58 screenshot). User asked for the
+  previous header back. MainActivity.kt is byte-identical
+  to v0.4.29 again; full "MiraVolt" title + subtitle on
+  every tab.
+- Kept from v0.4.30, untouched: stale-notification gate
+  (15m age / level / plug flip), screen-on lockscreen
+  catch-up, 15-minute watchdog, post time always shown,
+  drain/screen split same fraction, "since unplug" label.
+- Regression: V0431Test asserts no scrim over the header,
+  v0.4.29 header surface/padding, full title and every
+  tab subtitle in source.
+
+## v0.4.30 (2026-12-28) — screenshot mismatch fix: stale notification, Active drain, header overlap
+versionCode 42. No internet permission, no new permissions.
+Every existing option, setting and history kept. 261 unit
+tests pass (5 new V0430 screenshot-case probes). TESTKEY
+signed build; sign with your own key before installing over
+an own-key build. Not phone-tested.
+
+- Root cause: period start was right (Used 1h at 2:50 PM =
+  since unplug ~1:50 PM, matching system "last charged
+  2h20m ago" at 4:10 PM); the notification itself was 80m
+  stale. "Don't update when screen is off" (default ON)
+  skipped every dark refresh with no age cap, and if
+  ColorOS killed the service the dynamic screen-on receiver
+  died with it, so lockscreen wake never caught up.
+- Fix: screen-off gate now always refreshes on plug flip,
+  level change, or 15m age; screen-on/user-present refresh
+  is forced (lockscreen wake, before unlock); a 15-minute
+  inexact watchdog alarm (no new permission) samples,
+  re-posts the notification and restarts the service even
+  if it was killed; notification always shows its post
+  time; a rich-build failure posts the basic copy instead
+  of failing silently stale; the service samples every 5m
+  so history gaps stay short.
+- Fix: Active drain sat on "Measuring" beside Screen on
+  30m/2.9% because drainStats discarded >30m segments
+  while periodStats split them. Segments up to 2h now
+  split by the same screen-on fraction in both helpers,
+  with a labelled period-split est. fallback. Idle 8.1%/h
+  above screen-on was partly this asymmetry; awake
+  screen-off time (71.7% in the screenshot) can still make
+  idle genuinely high.
+- Used/Charged line now names its window: "since unplug" /
+  "since plug-in" (system Battery totals are today's).
+- Fix: floating header is always opaque (even Glass trial)
+  with an opaque top scrim and content padding from the
+  measured header height, so scrolled Settings rows no
+  longer peek around/through the header as overlap.
+
+## v0.4.29 (2026-12-28) — Chowkidar round-13 FAIL fix: midpoint ambiguity band
+versionCode 41. No internet permission, no new permissions. Every
+existing option, setting and history kept. 256 unit tests pass
+(6 new V0429 probes; the 5 hole probes failed on 0.4.28 logic
+first with the exact hole numbers below, the preserve probe
+passed before and after; 0.4.28 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build;
+sign with your own key before installing over an own-key build.
+Not phone-tested.
+
+- Fix, midpoint flip: nearest-cluster assignment (v0.4.28)
+  flipped at the exact geometric midpoint of the competing
+  centres, so a prior/later/peak sample derived just on the
+  other side of the midpoint — 10200 against 15000/7500
+  (midpoint 10607), 6300/5950 against 7500/5000 (midpoint
+  6124) — was assigned to the wrong side only and its
+  peak/trough never capped the recovery/undone run: tie
+  prior/later and clean-tie prior/later won (glitch 3000),
+  the low mirror won (1000), a band prior blocked a genuine
+  low 1% through segment-slopes-to, an override majority
+  peak in the band let the recovery meet the 2% requirement
+  (glitch 1000), discharge read 4.0% (600 mAh), a band
+  recovery sample destroyed a genuine split dip+recover,
+  and a band full undo (split or in one block) read as a
+  partial dip and won. A sample within the tight 5%
+  tolerance of the midpoint — the app's corroboration
+  resolution, so it is nearer one centre by less than that
+  resolution — and tight to neither centre is now honestly
+  ambiguous and assigned to both sides, capping both; close
+  clusters (8400/7500, band sample 7900) the same. Outside
+  the band the nearer centre still owns the sample: genuine
+  runs past a clearly other-side peak (9500 and just-outside
+  10000 against 15000/7500, 7000 against 5000/7500), a
+  just-outside 11250 cap, and the v0.4.28 genuine
+  14038/12500/8790 near-cluster outcomes are preserved.
+
+## v0.4.28 (2026-12-28) — Chowkidar round-12 FAIL fix: nearest-cluster assignment, dip+recover credit
+versionCode 40. No internet permission, no new permissions. Every
+existing option, setting and history kept. 250 unit tests pass
+(6 new V0428 probes; the 5 hole probes failed on 0.4.27 logic
+first with the exact hole numbers below, the preserve probe
+passed before and after; 0.4.27 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build;
+sign with your own key before installing over an own-key build.
+Not phone-tested.
+
+- Fix 1, near-cluster prior/later outside the exact tight
+  group: a prior sample derived 14038 (7300 at 52%, 6.4% below
+  the 15000 cluster; 7420 just outside tight membership) or a
+  later undo derived 14038 was invisible to the retained cap,
+  so a recovery/undone run won the tie (glitch 3000), the low
+  mirror won with 1000, a stuck segment blocked a genuine low
+  1% through segment-slopes-to, and discharge read 4.0%
+  (600 mAh). Relevant samples and segment endpoints are now
+  assigned to the nearest competing cluster centre in log
+  space (geometric midpoint), not exact tight membership.
+- Fix 2, 15% boundary: a clean-tie prior/later derived 12500
+  against a 15000 target and an override majority peak derived
+  8790 against a 7500 majority sat just outside the 15%
+  relevant cluster, so the recovery won (glitch 3000 / 1000).
+  Nearest assignment has no 15% flip: both are nearer their
+  own cluster than the competing one and cap the recovery;
+  the ties are honestly null and the majority stands.
+- Fix 3, split dip+recover: a genuine run split by an
+  interleave, then a partial dip and recovery to its end, was
+  destroyed by the later trough while the same dip+recover in
+  one block stood. Retained territory is credited when the dip
+  never reaches the run start and the level recovers to the
+  run end (high, low and override mirrors stand). A dip to the
+  run start is a full undo and earns no credit even if it
+  recovers again, split or in one block — the in-block
+  50% -> 52% -> 50% -> 52% oscillation that won on 0.4.27 is
+  now honestly null, same as the split form. Partial dip
+  without recovery stays destroyed; genuine near-cluster
+  slope and the counter-reset net 1% segment keep standing.
+
+## v0.4.27 (2026-12-28) — Chowkidar round-11 FAIL fix: block-splitter retained territory
+versionCode 39. No internet permission, no new permissions. Every
+existing option, setting and history kept. 244 unit tests pass
+(7 new V0427 probes; the 6 hole probes failed on 0.4.26 logic
+first with the exact hole numbers below, the preserve probe
+passed before and after; 0.4.26 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build;
+sign with your own key before installing over an own-key build.
+Not phone-tested.
+
+- Fix, block-splitter bypass: a slope run was judged only
+  inside its own contiguous block of relevant samples, so one
+  interleaved sample from the other cluster split the block
+  and hid relevant samples in other blocks — prior drift /
+  trough before the run, or undo after it. A trough recovery
+  50% -> 51% -> 52% after a prior 52% won a tie (glitch 3000
+  accepted), the low mirror won with 1000, a majority recovery
+  58% -> 59% -> 60% after drifting 60% -> 61% -> 58% met the
+  override's 2% slope requirement (glitch 1000 accepted), a
+  split stuck drift blocked a genuine low 1% through the
+  segment-slopes-to check, a run undone in another block still
+  won its tie, and the discharge mirror read 4.0% (600 mAh).
+  A run now counts only for retained new territory over all
+  relevant samples: its end past the prior relevant maximum
+  (and its own start), minus the later undo below its end
+  among later relevant samples, must reach its span — not the
+  global net, so a distant same-cluster sample after a drift
+  still cannot inflate the cap. The ties are honestly null
+  both, the majority and the genuine low reference stand, and
+  discharge mAh is honestly null. Genuine monotonic movement
+  retained in flat repeats in another block, a genuine
+  majority slope past an earlier lower majority sample and
+  the counter-reset net 1% segment keep their span.
+
+## v0.4.26 (2026-12-28) — Chowkidar round-10 FAIL fix: block net, contiguous run, drift net +1
+versionCode 38. No internet permission, no new permissions. Every
+existing option, setting and history kept. 237 unit tests pass
+(4 new V0426 probes; the 3 hole probes failed on 0.4.25 logic
+first with the exact hole numbers below, the preserve probe
+passed before and after; 0.4.25 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build;
+sign with your own key before installing over an own-key build.
+Not phone-tested.
+
+- Fix 1, distant/interleaved same-cluster net cap: the net cap
+  on slope span ran over every relevant sample, so a drifting
+  glitch cluster (7500 at 50% -> 7650 at 51% -> 7200 at 48% ->
+  7350 at 49% -> 7500 at 50%) plus a distant 7800 at 52% after
+  sane flat repeats won a tie (sane 1500 null, glitch 3000
+  accepted), interleaved drift the same, and an earlier
+  majority 4350 at 58% before a stuck witness let a drifting
+  majority meet the override's 2% slope requirement (sane
+  1500 null, glitch 1000 accepted). Span is now one run inside
+  one contiguous block of relevant samples, net of that block
+  only: the tie is honestly null both, the majority stands.
+- Fix 2, run across gaps/interleaves: segments over
+  noncontiguous intervals {50, 53} joined into one run of
+  span 2 across sane interleaves or a level jump and flipped
+  tie (glitch 3000 accepted) and override (glitch 1000
+  accepted). Adjacent segments now join only with contiguous
+  intervals and no forward jump past the previous segment's
+  end; separated segments are separate runs.
+- Fix 3, drift net +1 decisive: a low glitch cluster drifting
+  2500 at 50% -> 2550 at 51% -> 2450 at 49% -> 2500 at 50% ->
+  2550 at 51% capped its recovery span 2 to a decisive
+  genuine-looking 1% and won the tie (glitch 1000 accepted),
+  and a high cluster's stuck drift net +1 blocked a genuine
+  low 1% through the segment-slopes-to check. A run whose net
+  movement is below its span (or whose block leaves its net
+  range) now counts for nothing, not as a genuine 1%.
+  Genuine monotonic 1%/2%, flat pause, partial overlap ending
+  net +2 and the counter-reset net 1% segment keep their span
+  and still stand.
+
+## v0.4.25 (2026-12-28) — Chowkidar round-9 FAIL fix: drift oscillation span
+versionCode 37. No internet permission, no new permissions. Every
+existing option, setting and history kept. 233 unit tests pass
+(3 new V0425 probes, each failed on 0.4.24 logic first with the
+exact hole numbers below; 0.4.24 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build; sign
+with your own key before installing over an own-key build. Not
+phone-tested.
+
+- Fix, drift manufactures slope span: distinct level intervals
+  (v0.4.24) still counted drift as a 2% span — a glitch cluster
+  derived 15000 x4 by drifting 7500 at 50% -> 7650 at 51% ->
+  7350 at 49% -> 7500 at 50% covers distinct intervals 50 and
+  49 and beat sane 4500 at 60% x4 flat in a tie (sane 1500
+  null, glitch 3000 accepted); a stuck witness 3000 at 60%
+  against a sane majority drifting 4500 at 60% -> 4550 at 61%
+  -> 4450 at 59% -> 4500 at 60% met the override's 2%
+  majority-slope requirement the same way (sane 1500 null,
+  glitch 1000 accepted). Counter-varying counters, 3-interval
+  drift (50% -> 51% -> 48% -> 49% -> 50%, whose recovery run
+  is contiguous monotonic), drift ending net +1, a drifting
+  high cluster whose stuck segments slope to the low value,
+  and discharge mirrors were the same. Slope span is now only
+  the distinct intervals of one contiguous monotonic run,
+  capped by the net directional movement of the relevant
+  samples — in the tie span and segment-slopes-to check, the
+  clean-tie self-consistent spans and median-agreement check,
+  and the override agreeing span. A monotonic up-2 run then
+  fully undone (level returns to the run start) nets to zero
+  and counts for nothing, decided as the same family: the tie
+  is honestly null both and the majority stands (sane 1500
+  counts, glitch 1000 null). Genuine monotonic movement, the
+  counter-reset net 1% segment and partial overlap ending net
+  positive keep their span and still stand.
+
+## v0.4.24 (2026-12-28) — Chowkidar round-8 FAIL fix: oscillation span and median pair
+versionCode 36. No internet permission, no new permissions. Every
+existing option, setting and history kept. 230 unit tests pass
+(3 new V0424 probes, each failed on 0.4.23 logic first with the
+exact hole numbers below; 0.4.23 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build; sign
+with your own key before installing over an own-key build. Not
+phone-tested.
+
+- Fix 1, oscillation manufactures slope span: a glitch cluster
+  derived 15000 x4 by oscillating 7500 at 50% -> 7650 at 51%
+  twice against sane 4500 at 60% x4 flat summed the same
+  50-51% interval twice into a 2% slope span and won the tie
+  (sane 1500 null, glitch 3000 accepted); a stuck witness
+  3000 at 60% against a sane majority oscillating 4500 at
+  60% -> 4550 at 61% twice met the override's 2%
+  majority-slope requirement the same way (sane 1500 null,
+  glitch 1000 accepted). Slope span is now distinct level
+  intervals covered, never summed repeats — in the tie span,
+  the clean-tie self-consistent spans, the override agreeing
+  span and aggregate (per-interval median delta), the
+  candidate-slope target (per-interval median slope) and the
+  level-fit excess. The tie is honestly null both, the
+  majority stands (sane 1500 counts, glitch 1000 null), and
+  a genuine distinct 2% span still counts as slope evidence.
+- Fix 2, wide spread tight pair far from median: derived
+  votes 7500, 7500, 9600, 9800, 11000, 12000, 15000, 15000
+  supported the fake upper median 11000 with the 9600/9800
+  tight pair ~13% below it, inside the old 15% window (sane
+  1500 null, glitch 2200 accepted). The supporting pair must
+  now sit tight to the median itself, within 5%; spread
+  votes around a tight pair at the median still stand.
+
+## v0.4.23 (2026-12-28) — Chowkidar round-7 FAIL fix: tie, witness and spread guards
+versionCode 35. No internet permission, no new permissions. Every
+existing option, setting and history kept. 227 unit tests pass
+(4 new V0423 probes, each failed on 0.4.22 logic first with the
+exact hole numbers below; 0.4.22 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build; sign
+with your own key before installing over an own-key build. Not
+phone-tested.
+
+- Fix 1, both sides slope tie: derived votes tied 3 vs 3 and
+  both clusters sloped self-consistently (glitch 15000 over 2%,
+  sane 7500 over 1%) and the span contest picked the glitch —
+  sane gain 1500 null, glitch 3000 accepted; 4 vs 4, a 3%-vs-1%
+  span contest, the sane-wider mirror and discharge were the
+  same. Slope evidence on both sides is now evidence for
+  neither, whatever the span difference: honestly null both,
+  while sane slope against glitch flat repeats still picks sane.
+- Fix 2, equal clusters within 15%: glitch derived 8400 x3 flat
+  against sane 7500 sloping merged into one loose cluster and
+  the upper median 8400 stood (sane 1500 null, glitch 1680
+  accepted); exact-15% 8625, flat equal clusters, two samples
+  12-15% apart and discharge were the same. Equal tight
+  clusters (votes split at gaps over 5%) holding most votes are
+  now a tie at any separation, resolved by slope evidence or
+  honestly null — no 15% threshold discontinuity.
+- Fix 3, same-level/gap-2 witness duplicate: counter-reset and
+  jump-up shapes whose witness sat at the same level as the
+  offset cluster (5925 at 79% -> 4000 at 79% -> 3925 at 78%
+  duplicated read 1.48% instead of 1.0% (75 mAh); jump-up
+  0.67%) or 2% away in level (6075 at 81% read 3.48% for a 3%
+  drop; jump-up 2.67%) got no duplicate discount and, at gap 2,
+  no corroboration. A counter-discontinuity witness next to the
+  offset cluster now corroborates at any level gap and earns
+  the discount, guarded by the offset size (reset/jump-up
+  implied level within 28 points of stated; the v0.4.20 stuck
+  candidate sits 30 points off and still cannot flip a
+  majority).
+- Fix 4, wide spread fake median: derived votes 7500, 7500,
+  9000, 10000, 11000, 12000, 15000, 15000 with no tight
+  majority made the isolated upper median 11000 a fake
+  consensus (sane 1500 null, glitch 2200 accepted). A median
+  with no tight pair of votes near it is now honestly null;
+  spread votes around a tight pair at the median (v0.4.21)
+  still stand.
+
+## v0.4.22 (2026-12-28) — Chowkidar round-6 FAIL fix: reference vote redesign
+versionCode 34. No internet permission, no new permissions. Every
+existing option, setting and history kept. 223 unit tests pass
+(5 new V0422 probes, each failed on 0.4.21 logic first with the
+exact hole numbers below; 0.4.21 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build; sign
+with your own key before installing over an own-key build. Not
+phone-tested.
+
+- Fix 1, tie slope candidate on the sane side: derived votes
+  tied 3 vs 3 (glitch 15000 flat repeats vs sane 7500 sloping
+  over 2%) and the below-median direction guard returned the
+  upper median 15000 — sane gain 1500 null, glitch 3000
+  accepted; discharge Used read "1.0% (150 mAh)" for a 2%
+  drop; 2 vs 2, 4 vs 4, 5 vs 5 and sane-first order were the
+  same, and a below tie 2 vs 2 (stale 2500 pair against a
+  20-21% majority) flipped to 2500. A clean tie is now
+  resolved by slope evidence: self-consistent slope segments
+  moving at least 2% and outmoving the opposing side pick
+  that side; with only weak slope evidence a below-median
+  candidate cannot flip the median. Sane 1500 counts, glitch
+  reads null, discharge reads 2.0% (150 mAh).
+- Fix 2, tie/two-sample 20-25% disagreement: a 3 vs 3 tie
+  only 20% apart (glitch 9000 flat vs sane ~7500, jump
+  segment sloping to 9000), its flat and 9375 variants, and
+  two samples derived 9000 vs 7500 all let the upper median
+  stand because disagreement meant 25% — glitch 1800
+  accepted, sane 1500 null. Disagreement is 15% everywhere;
+  a tie with no slope-evidence majority and two disagreeing
+  samples are honestly null, neither gain can be guarded.
+- Fix 3, flat duplicates x3: counter-reset/jump-up shapes
+  with the last sample repeated x3 read 2.490%/1.670%
+  instead of 2.0% (mAh null) because the duplicate discount
+  covered only one repeat. With a level-adjacent progression
+  witness (80 -> 79, 50 -> 51) flat duplicates of the offset
+  majority now count once toward the 2%-slope threshold —
+  distinct evidence, not persistence; a same-level witness
+  gets no discount, so the v0.4.20 single-witness majority
+  still holds. Both shapes read 2.0% again at any duplicate
+  count.
+- Fix 4, duplicate-discount abuse: a sane majority of 3
+  containing one flat duplicate was discounted to 2, so a
+  single 6000/9000 witness flipped it through one stuck/jump
+  segment (sane 1500 null, glitch 1200/1800 accepted). An
+  override candidate only 15-25% from the median is now
+  ambiguous small-offset/stuck evidence and the majority
+  wins; a real counter reset/jump-up offset is far (>25%).
+- Fix 5, close-15% early return picked the minority: a
+  single witness derived 6520 within 15% of a ~7483 majority
+  was handed back as the reference instead of the median
+  (sane 1500 null, glitch 1304 accepted; witness 6600/8500
+  variants at +20% and +40% the same). Agreement now
+  returns the median vote, and a direct gain against a
+  derived reference must match the level gain within +-2%
+  (level coarseness +-1%, reference error the rest), so
+  glitch 1304/1320/1700 and the +40% glitch gains read null
+  while sane 1500/3000 count. Design-known degraded gains
+  keep the loose bound.
+
+## v0.4.21 (2026-12-28) — Chowkidar round-5 FAIL fix: guard holes
+versionCode 33. No internet permission, no new permissions. Every
+existing option, setting and history kept. 218 unit tests pass
+(4 new V0421 probes, each failed on 0.4.20 logic first with the
+exact hole numbers below; 0.4.20 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build; sign
+with your own key before installing over an own-key build. Not
+phone-tested.
+
+- Fix 1, close-25% bypass: a single witness derived 6000/9000
+  within 25% of a strict sane majority of 5-6 (~7500) flipped
+  the reference through the loose early return (glitch gain
+  1200/1800 mAh for +20% accepted, sane 1500 null). Candidate
+  agreement with the median is now the 15% cluster tolerance;
+  anything looser goes through the full override guards, so
+  sane 1500 counts and 1200/1800 read null.
+- Fix 2, above tie: derived votes tied 3 vs 3 / 4 vs 4
+  (glitch 15000 vs sane ~7500) and the upper median
+  arbitrarily picked the glitch cluster (glitch 3000 accepted,
+  sane 1500 null). A tied vote with no strict majority is now
+  honestly null, like two disagreeing samples — neither gain
+  can be guarded, so both read null instead of a coin-flip
+  reference.
+- Fix 3, spread sane votes: sane derived votes spread around
+  a tight median cluster of only 2 let one 1% stuck/jump
+  segment override them (glitch 3000/500 accepted, sane 1500
+  null; discharge Used read "7.0% (1050 mAh)"). The 2%-slope
+  requirement now counts every vote disagreeing with the
+  candidate, not just the tight cluster, and spread
+  non-candidate votes matching the tight cluster block the
+  override. Sane 1500 counts, glitch reads null, discharge
+  reads ~4.97% with mAh honestly null.
+- Fix 4, flat duplicate: one exact flat repeat of the last
+  sample inflated the counter-reset/jump-up offset majority
+  from 2 to 3, the 2% rule blocked the override and Used
+  read 2.481%/1.670% instead of 2.0%. That single repeat in
+  the reset/jump-up shape (witness level-adjacent, continuous
+  level progression) no longer counts toward the threshold;
+  both shapes read 2.0% with mAh null again.
+
+## v0.4.20 (2026-12-28) — Chowkidar FAIL fix: majority-count guard
+versionCode 32. No internet permission, no new permissions. Every
+existing option, setting and history kept. 214 unit tests pass
+(4 new V0420 probes, 3 hole probes failed on 0.4.19 logic first,
+reset/jump-up guard passed both; 0.4.19 was never delivered —
+Chowkidar FAILed it, this replaces it). TESTKEY signed build; sign
+with your own key before installing over an own-key build. Not
+phone-tested.
+
+- Fix: the count variant of the 0.4.19 hole — the 2%-slope
+  requirement was keyed on candidate backing (3+ samples), so a
+  glitch pair or a single witness plus a strict sane majority
+  (5-6 derived votes) whose only level move was one 1% stuck/jump
+  segment still defeated the majority reference. Above pair
+  (7500 at 50% x2, derived 15000; majority 4500 at 60% -> 4650 at
+  61%, median 7622, jump slope 15000): glitch 3000 mAh gain was
+  accepted, now null. Below pair (majority 1500 at 20% -> 1525 at
+  21%, median 7261, stuck slope 2500; stale pair 1250 at 50% x2):
+  sane 1500 read null and glitch 500 was accepted, now reversed.
+  Single witness (3000 at 60%, derived 5000; majority 4500 at
+  60% -> 4550 at 61%): sane 1500 read null and glitch 1000 was
+  accepted, now reversed. Discharge mirrors fixed too. The
+  requirement is now keyed on the majority itself: a majority of
+  3+ derived votes must slope to the candidate over at least 2%
+  of level movement, however few samples corroborate the
+  candidate; only a majority of 2 (counter reset 6000 at 80% ->
+  4000 at 79% -> 3925 at 78%, and counter jump-up 3750 at 50% ->
+  5750 at 51% -> 5825 at 52%) may still override on a single 1%
+  slope segment, both still reading 2.0% with mAh null.
+- Fix: with a derived (design-unknown) reference, a direct
+  charging gain implying far less % than the level gained is now
+  rejected (mirror of the +3% upper glitch bound) — the loose
+  stuck bound alone accepted glitch 1000 mAh for +20% (implied
+  13.4%) against a sane ~7459 derived reference. Design known
+  keeps the loose bound, so a degraded battery gaining 1200 mAh
+  for +20% against a 7500 design still counts.
+
+## v0.4.19 (2026-12-28) — Chowkidar FAIL fix: majority reference
+versionCode 31. No internet permission, no new permissions. Every
+existing option, setting and history kept. 210 unit tests pass
+(5 new V0419 probes, 4 failed on 0.4.18 logic first, reset/jump-up
+guards passed both; 0.4.18 was never delivered — Chowkidar FAILed
+it, this replaces it). TESTKEY signed build; sign with your own key
+before installing over an own-key build. Not phone-tested.
+
+- Fix: a glitch trio (derived 2500 x3, duplicate sample included)
+  plus one stuck segment in a strict sane majority (derived ~7500
+  x5, 4500 at 60% -> 4525 at 61% sloping to 2500) defeated the
+  majority reference — sane charging gain 1500 mAh read null,
+  glitch 500 mAh was accepted, discharge Used read "2.0% (50 mAh)"
+  for a 1% net drop, and a 3-vs-3 tie flipped the same way. A
+  below-median candidate backed by 3+ candidate-valued samples no
+  longer overrides the derived majority, majority remaining
+  counters must physically fit inside the candidate capacity, the
+  corroborating witness must not be part of the same contiguous
+  candidate cluster as a candidate segment (duplicate trio member
+  is not independent), and the majority cluster's aggregate slope
+  over all its level moves must match the candidate (one stuck or
+  jump segment is not enough; with 3+ candidate samples the
+  majority must slope to it over at least 2% of level movement).
+  Counter-reset case (6000 at 80% -> 4000 at 79% -> 3925 at 78%)
+  still reads 2.0% with mAh null, and the lone-witness counter
+  jump-up shape still overrides its offset median.
+
+## v0.4.18 (2026-12-28) — Chowkidar round-4 FAIL fix: candidate guard
+versionCode 30. No internet permission, no new permissions. Every
+existing option, setting and history kept. 205 unit tests pass
+(2 new V0418 probes, each failed on 0.4.17 logic first; 0.4.17
+was never delivered — Chowkidar FAILed it, this replaces it).
+TESTKEY signed build; sign with your own key before installing
+over an own-key build. Not phone-tested.
+
+- Fix: a consistent glitch pair giving the lone segment
+  candidate defeated the sane majority reference — level
+  dropped 1% but Used read "7.0% (175 mAh)", and in charging
+  a sane 1500 mAh gain was rejected. A candidate far from
+  the derived median may override it only when a derived
+  reference outside the candidate segment corroborates it,
+  a strict majority's own segment slope is that candidate
+  (the counter-reset case), and it fits every segment's
+  level movement at least as well as the median.
+- Fix: with only two disagreeing counter samples the
+  upper median arbitrarily picked the wrong reference and
+  a glitch direct gain of 4000 mAh was accepted. Two
+  derived references disagreeing by over 25% now give an
+  honest null reference, and a direct gain that cannot be
+  guarded reads null instead of falling through to the
+  no-counter plausible-battery branch.
+
+## v0.4.17 (2026-12-28) — Chowkidar round-2 FAIL fix: robust reference
+versionCode 29. No internet permission, no new permissions. Every
+existing option, setting and history kept. 203 unit tests pass
+(2 new V0417 probes, each failed on 0.4.16 logic first; 0.4.15
+and 0.4.16 were never delivered — Chowkidar FAILed both, this
+replaces them). TESTKEY signed build; sign with your own key
+before installing over an own-key build. Not phone-tested.
+
+- Fix: charging-detail direct-gain guard reference could be
+  poisoned by a stale discharging sample when design capacity
+  was unknown — a sane 1500 mAh gain was rejected and a glitch
+  4000 mAh gain accepted. Only charging samples vote now.
+- Fix: period reference trusted the earliest own-state sample
+  even when it was itself the glitch (2000 mAh at 80% before
+  sane samples read "3.0% (75 mAh)"). The reference is now a
+  robust vote across own-state samples: median derived
+  capacity, with sane segment deltas breaking the tie after a
+  counter reset. Same vote guards charging-detail segments.
+- README version line updated (was stale at 0.4.8).
+
+## v0.4.16 (2026-12-28) — Chowkidar FAIL fix: reference + split coverage
+versionCode 28. No internet permission, no new permissions. Every
+existing option, setting and history kept. 201 unit tests pass
+(2 new V0416 probes, each failed on 0.4.15 logic first; 0.4.15
+was never delivered — Chowkidar FAILed it, this replaces it).
+TESTKEY signed build; sign with your own key before installing
+over an own-key build. Not phone-tested by Muse.
+
+- Fix: a stale opposite-state sample could poison the period
+  counter reference (capacity unknown): 2000 mAh at 80% while
+  charging derived a 2500 mAh reference, so a sane flat 75 mAh
+  drop read "3.0% (75 mAh)" instead of 1.0%. Only the period's
+  own samples set the reference now.
+- Fix: charging-detail fallback split invented a pct-share
+  split on partial level coverage when the counter was
+  missing, while the same data with a sane counter read null.
+  The fallback split now needs level coverage (flat history
+  still splits by time share).
+
+## v0.4.15 (2026-12-28) — Chowkidar 3-hole fix
+versionCode 27. No internet permission, no new permissions. Every
+existing option, setting and history kept. 199 unit tests pass
+(3 new V0415 probes, each failed on 0.4.14 logic first).
+TESTKEY signed build; sign with your own key before installing
+over an own-key build. Not phone-tested by Muse.
+
+- Fix: flat history charging split read 0/0 mAh beside a sane
+  direct gain of 1500 mAh — flat 0 mAh counter segments counted
+  as evidence and blocked the split. The measured gain now
+  splits by level-% share (time share when level never moved).
+- Fix: capacity unknown Used pair read "0.0% (75 mAh)" on a flat
+  level with a sane counter drop — % came from level only while
+  mAh came from the counter. Sane counter segments now add
+  counter-implied % against one period reference (earliest
+  counter/level pair, so a counter reset cannot distort the
+  next segment's reference); fallback segments keep level %.
+- Fix: history covering half the charging session summed its
+  partial segment mAh as the gained total beside the full
+  gained %. The segment sum is the total only when segment
+  level gain covers the session gained % (+-1% coarseness);
+  otherwise gained/split read honestly null, unless a sane
+  direct gain covers the session (split then stays null when
+  the unobserved part's screen state is unknown).
+
+## v0.4.14 (2026-12-28) — Chowkidar FAIL fix round 2: unknown-capacity guard
+versionCode 26. No internet permission, no new permissions. Every
+existing option, setting and history kept. 196 unit tests pass
+(3 new V0414 probes, each failed on 0.4.13 logic first).
+TESTKEY signed build; sign with your own key before installing
+over an own-key build. Not phone-tested by Muse.
+
+- Fix: the charge-counter glitch guard switched off when
+  capacity/design capacity was unknown (0), so a counter reset
+  read as real usage: Used "2.0% (2075 mAh)" for a 2% drop, a
+  stuck counter read 85 mAh beside 4.0%, and charging detail
+  accepted a 6000 mAh gain for +20% (split 3000/3000) and a
+  +2000 mAh glitch segment. The guard now derives its
+  reference from counter/level (segment start, like discharge
+  periods since v0.4.12); with no derivable reference the
+  segment falls back to level % and mAh reads honestly null
+  instead of a partial or glitch sum. Sane counter data with
+  unknown capacity still counts.
+- Fix: charging-detail screen split could sum to more than
+  the gained mAh (partial sane segment 600 mAh + missing
+  segment's design-implied 750 = 1350 beside a measured
+  1200 mAh gain on a degraded battery). The split now sums
+  to the measured direct gain, keeping segment proportions.
+  A stuck or non-finite direct gain is no longer evidence.
+
+## v0.4.13 (2026-12-28) — Chowkidar FAIL fix: health range + mAh pairs
+versionCode 25. No internet permission, no new permissions. Every
+existing option, setting and history kept. 193 unit tests pass
+(4 new V0413 probes, each failed on 0.4.12 logic first).
+TESTKEY signed build; sign with your own key before installing
+over an own-key build. Not phone-tested by Muse.
+
+- Fix: health range did not contain its centre above 110%.
+  Three agreeing sessions implying 120% health showed a
+  110-110% range because the range bounds still clamped at
+  110 while health % itself clamps at 130. Both range paths
+  (weighted estimate + points text) now use the same 130
+  bound, so the range always contains the centre.
+- Fix: Used % and mAh disagreed. A missing/glitch counter
+  segment added its level % to Used but not its
+  level-implied mAh, so the pair read "4.0% (75 mAh)" when
+  the implied total was 300 mAh. Fallback mAh now joins the
+  screen split and total; capacity unknown reads honestly
+  null instead of partial, and no counter evidence at all
+  still invents nothing.
+- Fix: charging detail screen split read null/null mAh when
+  the mid-session sample had no counter, even with a sane
+  direct counter gain (e.g. 1500 mAh). The measured gain now
+  splits by the segments' level-% share (time share if the
+  level never moved) and sums to the measured gain, not a
+  design-implied number. A glitch direct gain is still not
+  evidence.
+- Fix: session mAh sanity was skipped under 5% gain, so
+  300 mAh over a displayed +2% (implying a >=10000 mAh
+  battery) beat a sane integrated estimate; sanity now
+  applies with +-1% level-coarseness allowance. A NaN or
+  infinite integrated estimate can no longer become the
+  session charge.
+- build.sh signing comment corrected: shipped APK verifies
+  v2+v3 (apksigner auto-skips v1 at minSdk 26), not v1+v2+v3.
+
+## v0.4.12 (2026-12-27) — Deep re-audit fix: counter fallbacks + period
+versionCode 24. No internet permission, no new permissions. Every
+existing option, setting and history kept. 189 unit tests pass
+(10 new V0412 probes, each failed on 0.4.11 logic first).
+TESTKEY signed build; sign with your own key before installing
+over an own-key build. Not phone-tested by Muse.
+
+- Fix: Used/screen split lost whole segments. A missing-counter
+  segment counted 0% whenever another segment had counter data;
+  a counter reset in the wrong direction (rising while
+  discharging) or a stuck counter also counted 0. All three now
+  fall back to level % for that segment. Capacity unknown no
+  longer leaves Used on "measuring" — level % answers.
+- Fix: charging detail dropped sparse segments over 30 minutes
+  (screen split read 0/0 on a 2h screen-off charge) and counted
+  counter-reset segments as 0 mAh. Long gaps now split with the
+  same 30m screen-on cap fraction as the notification; bad
+  segments fall back to level-implied mAh when real counter
+  evidence exists (still honestly null with no counter at all).
+- Fix: session mAh no longer picks the candidate "closest to
+  design capacity" (that pushed degraded batteries toward 100%
+  health). Direct plug-to-unplug counter delta wins, then
+  scaled partial coverage, then raw partial delta.
+- Fix: discharge health candidates never formed when design
+  capacity was unknown at low level (glitch-guard reference was
+  the remaining counter). Reference is now counter/level, same
+  as discharge periods.
+- Fix: a missed charge sampled in 1% steps (plugged
+  not-charging / status lag, 64->65->66->67) never reset the
+  Used period. Cumulative against-direction movement of 2%+
+  now resets it; the screenshot case (69% -> 65%) is unchanged.
+- Fix: health % display clamped at 40% hid a real degraded
+  battery; est. total screen-on/charge mixed idle drop into
+  its denominator and read about half. Both corrected.
+- Fix: cold-cache main-thread addSample/addSession/upsertCharger
+  could overwrite history/sessions/chargers with a single item
+  before preload finished (e.g. renaming a charger fast). They
+  queue on the IO thread instead.
+- Fix: window bars were styled before setContentView (launch
+  crash class on some phones); now after, guarded. Recent-colour
+  swatches 44dp -> 48dp touch target. "Precise level" renamed
+  "Counter level", 1 decimal, labelled counter/capacity est.
+
+## v0.4.11 (2026-12-27) — Audit fix: Used/screen split + counter guards
+versionCode 23. No internet permission, no new permissions. Every
+existing option, setting and history kept. 179 unit tests pass
+(8 new V0411). TESTKEY signed build; sign with your own key before
+installing over an own-key build. Not phone-tested by Muse.
+
+- Fix (screenshot): notification Used 36.9% in 6h20m an hour after
+  charging to 69% (now 65%). The stored period start was trusted
+  blindly; a charge/unplug flip missed while the service was dead
+  left a stale period spanning the charge. Period start is now
+  validated against history: a charge event after the stored start
+  (opposite-state samples, or a 2%+ level jump when the charge was
+  never sampled) resets the period, so Used reads ~4% in ~1h.
+- Fix: screen-off drain read 0.0% with all drain on screen-on
+  (15.3%/h). Screen-on time caps a long gap segment at 30m but
+  its drain was uncapped and all attributed screen-on. Drain now
+  splits with the same fraction as time; opposite-state segments
+  no longer count in the period at all.
+- Fix: shared counter-glitch guard now covers every counter path.
+  periodStats (Used/screen split), chargingDetail, sessionChargeMah
+  and dischargePeriods previously summed raw counter deltas, so one
+  counter reset inflated mAh/% (probe: 2075 mAh shown for a 75 mAh
+  segment). Glitch segments drop and fall back to level %.
+- Fix: backup export is an allowlist (exactly the import keys).
+  The old denylist exported unknown/future keys, which import then
+  rejected — our own backup would not restore.
+- Fix: backup import reads at most 16M chars (a huge picked file
+  could OOM the import); export no longer toasts success when the
+  output stream could not be opened.
+- Fix: Battery.snapshot is synchronized (counter-delta baselines
+  were mutated from main + IO threads); MainActivity declares
+  windowSoftInputMode=adjustResize so the keyboard cannot cover
+  dialog inputs.
+
+## v0.4.10 (2026-12-27) — Dock nav bar wapas
+versionCode 22. No internet permission, no new permissions. Every
+existing option, setting and history kept. TESTKEY signed build;
+sign with your own key before installing over an own-key build.
+Not phone-tested by Muse.
+
+- Fix: bottom dock icons/labels, dash and glow were hidden under
+  the dock surface. The surface carries elevation for its shadow,
+  which draws it above plain siblings; glow and tab row now carry
+  a higher translationZ, so the nav bar shows again with the same
+  shadow and glow spill.
+
+## v0.4.9 (2026-12-27) — Health bina Shizuku + MiraSoft font + dock glow
+versionCode 21. No internet permission, no new permissions. Every
+existing option, setting and history kept. 171 unit tests pass
+(14 new V049). TESTKEY signed build; sign with your own key before
+installing over an own-key build. Not phone-tested by Muse.
+
+- Battery health without Shizuku, from three sources: charging
+  sessions (20%+), discharge runs (20%+ counter drop / level drop,
+  glitch segments dropped by the shared counter guard), and the
+  charge counter at 100% (highest weight). Bigger spans weigh more
+  (weighted median). One source alone never sets health — Learning
+  until 2+ sources. Suspect results (under 60% or over 110% of
+  design) need 3 agreeing sources; bounds 30-130% of design.
+- Voltage cross-check: rest-voltage percent vs level down-weights
+  or rejects a candidate on mismatch. Whole-volts devices (OPPO)
+  skip the check, labelled "skipped — device reports whole volts".
+  Samples now store voltage (history mv/vc, backup-validated).
+- Health card + Passport show confidence (Learning / Estimated /
+  Verified), source count with breakdown, tight est. range and the
+  voltage-check label. All values labelled estimates.
+- MiraSoft Rounded is now the only font (regular/medium/semibold/
+  bold, same files as MiraHz). Old fonts removed everywhere,
+  including label/mono places (MiraSoft by weight). Crash-safe
+  fallback to the system font. OFL licence bundled at
+  assets/licenses/OFL-MiraSoft.txt (same file/place as MiraHz).
+- Full-charge counter cluster uses a true median for every size:
+  a 2-sample cluster averages the pair instead of taking the max,
+  so one high glitch sample cannot inflate capacity/health.
+- Dock matches the NEW MiraHz reference (MainScreen MiraDock):
+  no filled pill, 26x5dp accent dash centred over the selected
+  tab just above the dock top edge (88dp container, dash y=6dp,
+  72dp dock at the bottom), tilted elliptical glow centred on
+  the selected icon (y=46dp) spilling outside the dock and
+  fading out, never hard-clipped (clipChildren=false). Glow
+  alpha 0.34 light / 0.42 dark, radial stops 0 / 0.55 (x0.45) /
+  1, radiusX 74dp, tilt -8 degrees, scaleY 0.58. Dash + glow
+  slide together; selected colour lerp(accentReadable, accent,
+  dark 0.25 / light 0.45); dock shadow 5dp text-colour.
+
+## v0.4.8 (2026-12-26) — Screen on/off %/h
+versionCode 20. No internet permission, no new permissions. Every
+existing option, setting and history kept. 157 unit tests pass
+(4 new V048). Not phone-tested by Muse.
+
+- Notification Screen on/off lines now also show the short %/h rate:
+  "Screen on: 3h 42m • 26.3% (1912 mAh) • 7.1%/h" and
+  "Screen off: 2h 55m • 12.2% (885 mAh) • 4.2%/h" (screenshot case).
+  Same shared value in the in-app current-session card, so app and
+  notification read the same. Rate is percent ÷ hours for that split;
+  zero/too-short time (<1 min) or missing percent drops the %/h part
+  instead of showing a fake or exploded number. Charging-session
+  screen rows already showed %/h and are unchanged.
+
 ## v0.4.7 (2026-12-26) — MiraHz UI parity fix (audit M1-M30)
 versionCode 19. No internet permission, no new permissions. Every
 existing option, setting and history kept; notification Used line
