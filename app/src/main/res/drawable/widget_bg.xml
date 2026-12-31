@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Neutral dark widget surface (v0.4.36): accent comes from
+     the level text colour at runtime, not a fixed violet. -->
 <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
     <corners android:radius="20dp"/>
-    <gradient android:startColor="#9D4DFF" android:centerColor="#6A00F4"
-        android:endColor="#3D0A8F" android:angle="135"/>
+    <gradient android:startColor="#2A2A2A" android:centerColor="#1E1E1E"
+        android:endColor="#121212" android:angle="135"/>
 </shape>

@@ -37,7 +37,7 @@ class V032Test {
         assertEquals(600f, p.totalMah!!, 0.1f)
         assertEquals(8f, p.totalPercent!!, 0.1f)
         assertTrue(p.screenOnMs > 0)
-        assertEquals(p.durationMs, p.screenOnMs + p.screenOffMs)
+        assertEquals(p.durationMs, p.screenOnMs + p.screenOffMs + p.unknownMs)
     }
 
     @Test
@@ -54,11 +54,12 @@ class V032Test {
         // time. Segment 1 is a 1h gap after a screen-on sample:
         // half its 750 mAh is screen-on, half screen-off/unobserved,
         // plus segment 2's 150 mAh screen-off.
-        assertEquals(375f, p.screenOnMah!!, 0.1f)
-        assertEquals(525f, p.screenOffMah!!, 0.1f)
-        // Screen-on gap capped at 30 min.
-        assertEquals(1_800_000L, p.screenOnMs)
-        assertEquals(7_200_000L - 1_800_000L, p.screenOffMs)
+        // v0.4.36: both 1h segments are not observed.
+        assertEquals(0f, p.screenOnMah!!, 0.1f)
+        assertEquals(0f, p.screenOffMah!!, 0.1f)
+        assertEquals(900f, p.unknownMah!!, 0.1f)
+        assertEquals(0L, p.screenOnMs)
+        assertEquals(7_200_000L, p.unknownMs)
     }
 
     @Test

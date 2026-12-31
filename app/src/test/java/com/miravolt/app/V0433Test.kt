@@ -144,8 +144,10 @@ class V0433Test {
         // Every previous Home label/row still present somewhere.
         for (label in listOf(
             "Active drain (today)", "Idle drain (today)",
-            "Active drain (since unplug)", "Idle drain (since unplug)",
-            "Screen-on since unplug", "Est. total screen-on / charge",
+            // v0.4.37: rows kept, window label is honest
+            // ("since unplug" only when known, else "recorded").
+            "Active drain (\$window)", "Idle drain (\$window)",
+            "Screen-on \$window", "Est. total screen-on / charge",
             "Used", "Charged", "Total time", "Screen on", "Screen off",
             "Charging speed", "Charger type", "Screen time today",
             "Idle drain used", "Health (system)", "Technology",

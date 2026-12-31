@@ -71,10 +71,11 @@ class V0413Test {
         assertEquals(300f, p.totalMah!!, 1f)
         // Screen split pairs too: seg1 75 split half/half by the
         // 30m cap, seg2 225 all screen-off.
-        assertEquals(37.5f, p.screenOnMah!!, 1f)
-        assertEquals(262.5f, p.screenOffMah!!, 1f)
+        // v0.4.36: both 1h segments land in unknown.
+        assertEquals(300f, p.unknownMah!!, 1f)
         assertEquals(
-            p.totalMah!!, p.screenOnMah!! + p.screenOffMah!!, 1f
+            p.totalMah!!,
+            p.screenOnMah!! + p.screenOffMah!! + p.unknownMah!!, 1f
         )
         // Fallback segment FIRST, sane segment after: same total
         // (evidence learned later must still count).

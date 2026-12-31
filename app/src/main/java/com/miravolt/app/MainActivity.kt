@@ -16,6 +16,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -42,6 +43,12 @@ class MainActivity : Activity() {
     private var scrollView: ScrollView? = null
     private var healthRangeDays = 0 // 0 = all
     private var usageShowAll = false // Screen Time: expand past 20 apps
+    // Diagnostics log (v0.4.36): search text (spaces kept),
+    // manual I/W/E filter, entries loaded off the main thread.
+    private var diagLogQuery = ""
+    private var diagLogLevels = setOf("I", "W", "E")
+    private var diagLogEntries: List<Logic.LogEntry>? = null
+    private var diagLogLoading = false
     // Settings subpage (v0.4.1): null = category list, else category name.
     private var settingsCategory: String? = null
     private var heatMonthOffset = 0 // 0 = this month, -1 = last month
@@ -134,6 +141,47 @@ class MainActivity : Activity() {
         return stats
     }
 
+    // Screen time from usage events (v0.4.36): interval union,
+    // no bucket double-count. Cached 60s like the stats query.
+    private var usageTotalsCacheAt = 0L
+    private var usageTotalsCacheBegin = -1L
+    private var usageTotalsCache: Logic.UsageTotals? = null
+
+    private fun usageTotals(begin: Long): Logic.UsageTotals {
+        val now = System.currentTimeMillis()
+        val cached = usageTotalsCache
+        if (cached != null && begin == usageTotalsCacheBegin &&
+            now - usageTotalsCacheAt < 60000
+        ) return cached
+        val events = mutableListOf<Logic.UsageEvent>()
+        try {
+            val usm = getSystemService(Context.USAGE_STATS_SERVICE)
+                as UsageStatsManager
+            // 12h before begin so an app already foreground at
+            // midnight still counts from midnight.
+            val q = usm.queryEvents(begin - 12 * 3600_000L, now)
+            val e = android.app.usage.UsageEvents.Event()
+            var guard = 0
+            while (q.hasNextEvent() && guard++ < 200_000) {
+                q.getNextEvent(e)
+                if (e.eventType == 1 || e.eventType == 2 ||
+                    e.eventType == 23 || e.eventType == 15 ||
+                    e.eventType == 16
+                ) events.add(
+                    Logic.UsageEvent(
+                        e.packageName ?: "", e.timeStamp, e.eventType,
+                        e.className ?: "")
+                )
+            }
+        } catch (_: Exception) {
+        }
+        val totals = Logic.usageTotalsFromEvents(events, begin, now, packageName)
+        usageTotalsCacheBegin = begin
+        usageTotalsCacheAt = now
+        usageTotalsCache = totals
+        return totals
+    }
+
     // Close after 5 minutes inactivity (v0.3.5, default off): UI only,
     // the monitor service keeps measuring.
     private val inactivityHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -169,6 +217,9 @@ class MainActivity : Activity() {
         Store.preloadAsync(this) {
             if (!isFinishing && !isDestroyed) show(screen, keepScroll = true)
         }
+        // Opening the app ends any boot-blocked state
+        // (start-after-boot OFF) before lanes/service resume.
+        Store.clearBootBlocked(this)
         Engine.ensureService(this)
         // Service OFF: opening the app must not log a sample or post
         // alert notifications either.
@@ -190,6 +241,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        Store.clearBootBlocked(this)
         Engine.ensureService(this)
         show(screen, keepScroll = true)
         liveHandler.removeCallbacks(liveTick)
@@ -799,7 +851,75 @@ class MainActivity : Activity() {
     // details full width. No card/info/tap destination
     // removed; Remaining merged into hero, health compact taps
     // to full detail in History, cycles card lives there too.
+    /** Open system Alarms and reminders settings for MiraVolt. */
+    private fun openExactAlarmSettings() {
+        try {
+            startActivity(Intent(
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.parse("package:$packageName")
+            ))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                ))
+            } catch (_: Exception) {
+                toast("Could not open settings")
+            }
+        }
+    }
+
+    private fun exactAlarmValueText(): String =
+        when (Watchdog.exactAlarmGranted(this)) {
+            true -> "Allowed"
+            false -> "Not allowed"
+            null -> "Not needed on this Android version"
+        }
+
+    /**
+     * Exact-alarm banner (v0.4.38): top of Home on every open
+     * while Alarms and reminders is not allowed, because the
+     * inexact fallback lane can be deferred far past the
+     * 15-minute bound (40-minute stale screenshot) and the
+     * guidance used to hide inside Diagnostics. "Remind me
+     * tomorrow" is the nag limit; the Settings/Permissions
+     * rows stay visible even while snoozed.
+     */
+    private fun exactAlarmBanner(content: LinearLayout) {
+        if (!Logic.exactAlarmBannerVisible(
+                Watchdog.exactAlarmGranted(this),
+                Store.monitoring(this),
+                Store.exactAlarmSnoozeUntil(this),
+                System.currentTimeMillis()
+            )
+        ) return
+        val card = Ui.card(this, pal)
+        card.addView(Ui.cardTitle(
+            this, pal, "Exact alarm not allowed"))
+        card.addView(Ui.spacer(this, 4))
+        card.addView(Ui.text(this,
+            "Without Alarms and reminders, Android and ColorOS " +
+                "can delay MiraVolt's background update far " +
+                "past 15 minutes while the screen is off, so " +
+                "the notification can look stale. Allow it " +
+                "for on-time updates.",
+            14f, pal.muted))
+        card.addView(Ui.spacer(this, 8))
+        card.addView(actionButton("Allow exact alarm") {
+            openExactAlarmSettings()
+        })
+        card.addView(actionButton("Remind me tomorrow") {
+            Store.snoozeExactAlarmBanner(this,
+                System.currentTimeMillis() +
+                    Logic.EXACT_ALARM_SNOOZE_MS)
+            show(Screen.HOME, keepScroll = true)
+        })
+        content.addView(card)
+    }
+
     private fun buildHome(content: LinearLayout) {
+        exactAlarmBanner(content)
         val snap = Battery.snapshot(this)
         lastLiveCharging = snap.charging
         val history = Store.loadHistory(this)
@@ -942,6 +1062,26 @@ class MainActivity : Activity() {
         return row
     }
 
+    /**
+     * Current-period stats, single source (v0.4.35): Current
+     * session card and Drain card's screen-on row both read
+     * this exact value, so Screen on and Screen-on since
+     * unplug can never disagree again.
+     */
+    private fun currentPeriodStats(
+        snap: Snapshot, history: List<Logic.Sample>, now: Long
+    ): Logic.PeriodStats {
+        val start = Notify.periodStartMs(this, snap, history, now)
+        val current = Logic.Sample(
+            now, snap.level, snap.charging, snap.tempC, snap.screenOn,
+            snap.chargeCounterMah, snap.watts, snap.voltageMv,
+            snap.voltageApprox, plugged = snap.plugged
+        )
+        return Logic.currentPeriodStats(
+            history, current, start, capacityForEstimates()
+        )
+    }
+
     /** Active / idle drain card (all previous rows kept). */
     private fun drainCard(
         snap: Snapshot, history: List<Logic.Sample>, now: Long
@@ -949,7 +1089,15 @@ class MainActivity : Activity() {
         val today = history.filter { it.t >= Notify.startOfToday() }
         val capacity = capacityForEstimates()
         val drainToday = Logic.drainStats(today, capacity)
-        val sinceUnplug = samplesSinceUnplug(history)
+        // Since-unplug drain from the resolved period (v0.4.37):
+        // one flicker charging sample used to empty this window.
+        val resolution = Notify.periodResolution(this, snap, history, now)
+        val periodSide = snap.plugged != 0
+        val window = resolution.windowLabel(periodSide)
+        val sinceUnplug = history.filter { it.t >= resolution.startMs } +
+            Logic.Sample(now, snap.level, snap.charging, snap.tempC,
+                snap.screenOn, snap.chargeCounterMah, snap.watts,
+                snap.voltageMv, snap.voltageApprox, plugged = snap.plugged)
         val drainUnplug = Logic.drainStats(sinceUnplug, capacity)
         val card = dashboardCard("Drain", Screen.HISTORY)
         // Instant estimate from live current when history is too short,
@@ -969,12 +1117,21 @@ class MainActivity : Activity() {
         }
         card.addView(Ui.stackedLabelValue(this, pal, "Active drain (today)", rate(drainToday.activePerHour, true)))
         card.addView(Ui.stackedLabelValue(this, pal, "Idle drain (today)", rate(drainToday.idlePerHour, false)))
-        card.addView(Ui.stackedLabelValue(this, pal, "Active drain (since unplug)", rate(drainUnplug.activePerHour, true)))
-        card.addView(Ui.stackedLabelValue(this, pal, "Idle drain (since unplug)", rate(drainUnplug.idlePerHour, false)))
+        card.addView(Ui.stackedLabelValue(this, pal, "Active drain ($window)", rate(drainUnplug.activePerHour, true)))
+        card.addView(Ui.stackedLabelValue(this, pal, "Idle drain ($window)", rate(drainUnplug.idlePerHour, false)))
+        // Single source (v0.4.35): same period screen-on as
+        // the Current session card, not drainStats (which
+        // skips >2h segments and missed the live sample:
+        // 34m beside 4m in the 2026-12-29 screenshot). While
+        // charging the period is this charge, so the label
+        // says so; the row itself is always kept.
+        val period = currentPeriodStats(snap, history, now)
         card.addView(
             Ui.stackedLabelValue(
-                this, pal, "Screen-on since unplug",
-                Logic.formatDuration(drainUnplug.screenOnMs)
+                this, pal,
+                if (periodSide) "Screen-on this charge"
+                else "Screen-on $window",
+                Logic.formatDuration(period.screenOnMs)
             )
         )
         val estSot = drainUnplug.estimatedTotalSotMs
@@ -1214,16 +1371,12 @@ class MainActivity : Activity() {
         snap: Snapshot, history: List<Logic.Sample>, now: Long
     ): LinearLayout {
         val card = dashboardCard("Current session", Screen.SESSIONS)
-        val start = Notify.periodStartMs(this, snap, history, now)
-        val samples = history.filter { it.t in start..now } +
-            Logic.Sample(now, snap.level, snap.charging, snap.tempC,
-                snap.screenOn, snap.chargeCounterMah, snap.watts,
-                snap.voltageMv, snap.voltageApprox)
-        val period = Logic.periodStats(
-            samples, start, now, snap.charging, capacityForEstimates()
-        )
-        val label = if (snap.charging) "Charged" else "Used"
-        val sign = if (snap.charging) "+" else "-"
+        // Single source (v0.4.35), shared with the Drain card.
+        val period = currentPeriodStats(snap, history, now)
+        val periodSide = snap.plugged != 0
+        val resolution = Notify.periodResolution(this, snap, history, now)
+        val label = if (periodSide) "Charged" else "Used"
+        val sign = if (periodSide) "+" else "-"
         val big = period.totalPercent?.let {
             "$sign${"%.1f".format(it)}%" +
                 (period.totalMah?.let { mah -> "  ${"%.0f".format(mah)} mAh" } ?: "")
@@ -1231,13 +1384,17 @@ class MainActivity : Activity() {
         card.addView(Ui.text(this, label, 13f, pal.muted))
         card.addView(Ui.text(this, big, 30f, pal.text, bold = true))
         card.addView(Ui.stackedLabelValue(this, pal, "Total time",
-            Logic.formatDurationShort(period.durationMs)))
+            Logic.formatDurationShort(period.durationMs) +
+                " " + resolution.windowLabel(periodSide)))
+        card.addView(Ui.stackedLabelValue(this, pal, "Period start",
+            fmtDateTime(resolution.startMs) + " • " +
+                resolution.sourceLabel(periodSide)))
         if (snap.charging) {
             card.addView(Ui.stackedLabelValue(this, pal, "Charging speed",
                 "${Logic.chargingSpeedLabel(snap.watts)} • ${wattsText(snap)}"))
             card.addView(Ui.stackedLabelValue(this, pal, "Charger type", snap.pluggedLabel))
         }
-        val total = period.screenOnMs + period.screenOffMs
+        val total = period.screenOnMs + period.screenOffMs + period.unknownMs
         if (total > 0) {
             card.addView(SplitBarView(this, pal,
                 period.screenOnMs.toFloat() / total, pal.accent))
@@ -1249,6 +1406,14 @@ class MainActivity : Activity() {
         card.addView(Ui.stackedLabelValue(this, pal, "Screen off",
             Logic.screenSplitValue(period.screenOffMs,
                 period.screenOffPercent, period.screenOffMah)))
+        if (period.unknownMs >= 60000L) {
+            val pct = period.unknownPercent?.let {
+                "%.1f%%".format(it) } ?: "—%"
+            val mah = period.unknownMah?.let {
+                " (${"%.0f".format(it)} mAh)" } ?: ""
+            card.addView(Ui.stackedLabelValue(this, pal, "Not observed",
+                "${Logic.formatDurationShort(period.unknownMs)} • $pct$mah (est.)"))
+        }
         return card
     }
 
@@ -1319,11 +1484,9 @@ class MainActivity : Activity() {
                 14f, pal.muted))
             return card
         }
-        val stats = queryUsageCached(Notify.startOfToday())
-        val byPackage = stats
-            .filter { it.totalTimeInForeground > 60000 && it.packageName != packageName }
-            .groupBy { it.packageName }
-            .mapValues { (_, list) -> list.sumOf { it.totalTimeInForeground } }
+        val totals = usageTotals(Notify.startOfToday())
+        val byPackage = totals.perAppMs
+            .filter { it.value > 60000 }
             .entries.sortedByDescending { it.value }
         if (byPackage.isEmpty()) {
             card.addView(Ui.text(this,
@@ -1353,7 +1516,7 @@ class MainActivity : Activity() {
         topRow.addView(topTexts)
         card.addView(topRow)
         card.addView(Ui.stackedLabelValue(this, pal, "Screen time today",
-            Logic.formatDuration(byPackage.sumOf { it.value })))
+            Logic.formatDuration(totals.totalMs)))
         return card
     }
 
@@ -1369,13 +1532,6 @@ class MainActivity : Activity() {
             if (mins != null) "About ${Logic.formatMinutes(mins)} left (estimate)"
             else "Estimating time left…"
         }
-    }
-
-    private fun samplesSinceUnplug(history: List<Logic.Sample>): List<Logic.Sample> {
-        val sorted = history.sortedBy { it.t }
-        var lastChargingIdx = -1
-        for (i in sorted.indices) if (sorted[i].charging) lastChargingIdx = i
-        return if (lastChargingIdx < 0) sorted else sorted.drop(lastChargingIdx + 1)
     }
 
     /** Big charge-cycles card (Batt-style number, MiraHz card). */
@@ -1999,6 +2155,10 @@ class MainActivity : Activity() {
         card.addView(Ui.labelValue(this, pal, "Screen off",
             "+${d.screenOffPercent}% • ${mah(d.screenOffMah)} • " +
                 "${Logic.formatDuration(d.screenOffMs)} • ${rate(d.screenOffSpeedPerHour)} • ${ma(d.screenOffAvgMa)}"))
+        if (d.unknownMs >= 60000L) card.addView(
+            Ui.labelValue(this, pal, "Not observed",
+                "+${d.unknownPercent}% • ${mah(d.unknownMah)} • " +
+                    "${Logic.formatDuration(d.unknownMs)} (est.)"))
         card.addView(Ui.labelValue(this, pal, "Battery wear",
             d.wearCycles?.let { Logic.wearText(it, startLevel, snap.level) }
                 ?: "—"))
@@ -2191,12 +2351,10 @@ class MainActivity : Activity() {
             content.addView(card)
             return
         }
-        val stats = queryUsageCached(Notify.startOfToday())
+        val totals = usageTotals(Notify.startOfToday())
         // SAB apps: every app with foreground time today, no top-15 cut.
-        val byPackage = stats
-            .filter { it.totalTimeInForeground > 0 && it.packageName != packageName }
-            .groupBy { it.packageName }
-            .mapValues { (_, list) -> list.sumOf { it.totalTimeInForeground } }
+        val byPackage = totals.perAppMs
+            .filter { it.value > 0 }
             .entries.sortedByDescending { it.value }
         if (byPackage.isEmpty()) {
             val card = Ui.card(this, pal)
@@ -2210,8 +2368,10 @@ class MainActivity : Activity() {
             content.addView(card)
             return
         }
-        val total = byPackage.sumOf { it.value }
-        val launches = launchCountsToday()
+        // Union total: overlaps counted once, matches the
+        // system screen-on time instead of exceeding it.
+        val total = totals.totalMs
+        val launches = totals.launches
         // Per-app estimated mAh (v0.4.1): total screen mAh from
         // today's active drain rate x capacity, split by foreground
         // time share. Labelled est. — not an exact split.
@@ -2356,29 +2516,6 @@ class MainActivity : Activity() {
             )
         )
         content.addView(note)
-    }
-
-    /** App launches today from usage events (ACTIVITY_RESUMED = 1). */
-    private fun launchCountsToday(): Map<String, Int> {
-        return try {
-            val usm = getSystemService(Context.USAGE_STATS_SERVICE)
-                as UsageStatsManager
-            val events = usm.queryEvents(
-                Notify.startOfToday(), System.currentTimeMillis()
-            )
-            val counts = mutableMapOf<String, Int>()
-            val event = android.app.usage.UsageEvents.Event()
-            while (events.hasNextEvent()) {
-                events.getNextEvent(event)
-                if (event.eventType == 1 && event.packageName != packageName) {
-                    counts[event.packageName] =
-                        (counts[event.packageName] ?: 0) + 1
-                }
-            }
-            counts
-        } catch (_: Exception) {
-            emptyMap()
-        }
     }
 
     private fun hasUsageAccess(): Boolean {
@@ -2565,6 +2702,7 @@ class MainActivity : Activity() {
 
     /** Service master switch: persist + start/stop monitoring now. */
     private fun setService(on: Boolean) {
+        Store.clearBootBlocked(this)
         Store.put(this, "monitoring", on)
         if (on) {
             Engine.ensureService(this)
@@ -3213,10 +3351,17 @@ class MainActivity : Activity() {
         content.addView(
             switchRow(
                 "Don't update when screen is off",
-                "Saves battery; catches up when the screen turns on",
+                "Saves battery; still updates at least every " +
+                    "15 minutes, on level/plug change and on wake",
                 Store.notifNoUpdateScreenOff(this)
             ) { v -> Store.put(this, "notif_no_update_screen_off", v) }
         )
+        // Always present (v0.4.38), even while the Home banner
+        // is snoozed: the exact-alarm option never disappears.
+        content.addView(choiceRow(
+            "Exact alarm (Alarms and reminders)",
+            exactAlarmValueText()
+        ) { openExactAlarmSettings() })
         content.addView(
             switchRow("Show Active/Idle stats", "",
                 Store.notifShowDrain(this)) { v ->
@@ -3668,9 +3813,10 @@ class MainActivity : Activity() {
     }
 
     private fun notificationsAllowed(): Boolean {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE)
-            as android.app.NotificationManager
-        return nm.areNotificationsEnabled()
+        // Channel set to None counts as not allowed
+        // (v0.4.38): the monitor notification cannot show
+        // even when notifications are on for the app.
+        return Notify.monitorShowBlockReason(this) == null
     }
 
     private fun ignoringBatteryOptimization(): Boolean {
@@ -3709,6 +3855,19 @@ class MainActivity : Activity() {
             this,
             "Set MiraVolt to Unrestricted / Don't optimize so measuring " +
                 "and alerts keep working with the screen off.",
+            13f, pal.muted
+        ))
+        // Always present (v0.4.38): without exact alarm the
+        // background update lane can be deferred past 15m.
+        card.addView(choiceRow(
+            "Exact alarm (Alarms and reminders)",
+            exactAlarmValueText(), iconSizeDp = 48
+        ) { openExactAlarmSettings() })
+        card.addView(Ui.text(
+            this,
+            "Allow Alarms and reminders so the notification " +
+                "updates on time with the screen off. MiraVolt " +
+                "works without it, just less exactly.",
             13f, pal.muted
         ))
 
@@ -3803,6 +3962,352 @@ class MainActivity : Activity() {
     }
 
     // ---------- DIAGNOSTICS / ABOUT ----------
+    /**
+     * Background health rows (v0.4.35): why the notification
+     * is fresh or stale, from the recorded lane timestamps.
+     * Same rows in the Diagnostics card and the copied text.
+     */
+    private fun backgroundHealthRowsNow():
+        List<Pair<String, String>> {
+        val p = Store.prefs(this)
+        val exempt = try {
+            val pm = getSystemService(Context.POWER_SERVICE)
+                as PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Exception) {
+            false
+        }
+        return Logic.backgroundHealthRows(
+            serviceOn = Store.monitoring(this),
+            lastNotifMs = p.getLong("last_notif_t", 0L),
+            lastWatchdogMs = p.getLong("last_watchdog_t", 0L),
+            lastJobMs = p.getLong("last_job_t", 0L),
+            lastServiceMs = p.getLong("last_service_t", 0L),
+            batteryExempt = exempt,
+            nowMs = System.currentTimeMillis(),
+            formatTime = { fmtDateTime(it) },
+            lastSampleMs = p.getLong("last_sample_t", 0L),
+            exactAlarmGranted = Watchdog.exactAlarmGranted(this),
+            nextWatchdogMs = p.getLong("next_watchdog_t", 0L),
+            gapHistory = Logic.gapHistoryText(
+                p.getString("sample_gaps", "") ?: ""
+            ) { fmtDateTime(it) },
+            standbyBucket = Watchdog.standbyBucket(this),
+            notificationsEnabled = try {
+                notificationsAllowed()
+            } catch (_: Exception) {
+                null
+            }
+        )
+    }
+
+    /**
+     * Event log card (v0.4.36), MiraHz Diagnostics shape:
+     * newest first, grouped repeats xN, search (spaces kept),
+     * manual I/W/E filter popup with Apply/Clear, Refresh /
+     * Copy / Share / Delete. Read/parse off the main thread;
+     * copy/share are always chronological, all entries.
+     */
+    private fun buildDiagLogCard(content: LinearLayout) {
+        val card = Ui.card(this, pal)
+        card.addView(Ui.cardTitle(this, pal, "Event log"))
+        card.addView(Ui.spacer(this, 6))
+        val entries = diagLogEntries
+        if (entries == null) {
+            card.addView(Ui.text(this, "Loading log…", 14f, pal.muted))
+            if (!diagLogLoading) {
+                diagLogLoading = true
+                val app = applicationContext
+                Store.runIo {
+                    val loaded = Logic.parseLog(DiagLog.read(app))
+                    runOnUiThread {
+                        diagLogLoading = false
+                        diagLogEntries = loaded
+                        if (screen == Screen.DIAGNOSTICS && !isFinishing)
+                            show(Screen.DIAGNOSTICS, keepScroll = true)
+                    }
+                }
+            }
+            content.addView(card)
+            return
+        }
+        val filtered = Logic.filterLog(entries, diagLogLevels, diagLogQuery)
+        card.addView(Ui.text(
+            this, "Showing ${filtered.size} of ${entries.size}",
+            13f, pal.muted
+        ))
+        card.addView(Ui.spacer(this, 8))
+        // Search + filter row.
+        val searchRow = Ui.row(this)
+        val search = EditText(this).apply {
+            hint = "Search log..."
+            setText(diagLogQuery)
+            setSelection(text.length)
+            textSize = 15f
+            typeface = Fonts.body(this@MainActivity, false)
+            setTextColor(pal.text)
+            setHintTextColor(pal.muted)
+            background = Ui.inputBg(this@MainActivity, pal)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            minimumHeight = dp(52)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { _, _, _ ->
+                diagLogQuery = text.toString()
+                show(Screen.DIAGNOSTICS, keepScroll = true)
+                true
+            }
+        }
+        searchRow.addView(search)
+        val filterLabel = when {
+            diagLogLevels.size == 3 -> "All"
+            diagLogLevels.size == 1 -> when (diagLogLevels.first()) {
+                "I" -> "Info"; "W" -> "Warning"; else -> "Error"
+            }
+            else -> "${diagLogLevels.size} levels"
+        }
+        searchRow.addView(Ui.text(
+            this, "  $filterLabel  ", 14f,
+            Logic.accentTextOn(pal.accent, pal.cardAlt, pal.text),
+            bold = true
+        ).apply {
+            background = Ui.rippleCard(this@MainActivity, pal.cardAlt, 999f)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            minimumHeight = dp(52)
+            gravity = Gravity.CENTER
+            isClickable = true
+            contentDescription = "Filter log: $filterLabel"
+            layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                leftMargin = dp(10)
+            }
+            setOnClickListener {
+                diagLogQuery = search.text.toString()
+                showDiagFilterPopup()
+            }
+        })
+        card.addView(searchRow)
+        card.addView(Ui.spacer(this, 10))
+        // Toolbar: Refresh / Copy / Share / Delete.
+        fun tool(label: String, action: () -> Unit): TextView =
+            Ui.text(this, label, 14f, pal.text, bold = true,
+                gravity = Gravity.CENTER).apply {
+                background = Ui.rippleCard(this@MainActivity, pal.cardAlt, 999f)
+                setPadding(dp(8), dp(14), dp(8), dp(14))
+                minimumHeight = dp(52)
+                isClickable = true
+                contentDescription = label
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    leftMargin = dp(4); rightMargin = dp(4)
+                }
+                setOnClickListener { action() }
+            }
+        val tools = Ui.row(this)
+        tools.addView(tool("Refresh") {
+            diagLogEntries = null
+            show(Screen.DIAGNOSTICS, keepScroll = true)
+        })
+        tools.addView(tool("Copy") {
+            val app = applicationContext
+            Store.runIo {
+                val text = DiagLog.read(app).trimEnd('\n')
+                runOnUiThread {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE)
+                        as ClipboardManager
+                    cm.setPrimaryClip(
+                        ClipData.newPlainText("MiraVolt log", text))
+                    toast("Log copied")
+                }
+            }
+        })
+        tools.addView(tool("Share") {
+            val app = applicationContext
+            Store.runIo {
+                val text = DiagLog.read(app).trimEnd('\n')
+                runOnUiThread {
+                    try {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "MiraVolt log")
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        startActivity(
+                            Intent.createChooser(intent, "Share MiraVolt log"))
+                    } catch (_: Exception) {
+                        toast("No app available to share the log")
+                    }
+                }
+            }
+        })
+        tools.addView(tool("Delete") {
+            AlertDialog.Builder(this)
+                .setTitle("Delete event log?")
+                .setMessage(
+                    "All diagnostic log entries will be deleted. " +
+                        "This cannot be undone.")
+                .setPositiveButton("Delete log") { _, _ ->
+                    val app = applicationContext
+                    Store.runIo {
+                        DiagLog.clear(app)
+                        runOnUiThread {
+                            diagLogEntries = null
+                            toast("Log deleted")
+                            if (screen == Screen.DIAGNOSTICS)
+                                show(Screen.DIAGNOSTICS, keepScroll = true)
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .showStyled()
+        })
+        card.addView(tools)
+        card.addView(Ui.spacer(this, 10))
+        // Newest first, grouped repeats, capped for smooth scroll.
+        val groups = Logic.groupLogNewestFirst(filtered)
+        if (groups.isEmpty()) {
+            card.addView(Ui.text(
+                this,
+                if (entries.isEmpty()) "No log entries yet" else "No results",
+                14f, pal.muted, gravity = Gravity.CENTER
+            ))
+        }
+        for (g in groups.take(200)) {
+            val e = g.first
+            val levelColor = when (e.level) {
+                "E" -> pal.danger
+                "W" -> pal.warn
+                else -> Logic.accentTextOn(pal.accent, pal.cardAlt, pal.text)
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = Ui.rippleCard(this@MainActivity, pal.cardAlt, 20f)
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                minimumHeight = dp(56)
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            row.addView(Ui.text(this, e.msg, 14f, pal.text, bold = true))
+            val meta = "${e.level} ${e.tag} · " +
+                (g.times.lastOrNull() ?: e.time) +
+                if (g.times.size > 1) " · x${g.times.size}" else ""
+            row.addView(Ui.text(this, meta, 12f, levelColor))
+            card.addView(row)
+        }
+        if (groups.size > 200) card.addView(Ui.text(
+            this,
+            "Showing newest 200 groups — Copy or Share has the full log.",
+            12f, pal.muted
+        ))
+        content.addView(card)
+    }
+
+    /** Manual multi-select level filter (MiraHz): tick, then Apply. */
+    private fun showDiagFilterPopup() {
+        var draft = diagLogLevels.toMutableSet()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(8))
+        }
+        box.addView(Ui.text(this, "Filter log", 18f, pal.text, bold = true))
+        box.addView(Ui.text(
+            this, "Tick the levels to show, then Apply", 13f, pal.muted))
+        box.addView(Ui.spacer(this, 8))
+        val rowsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        box.addView(rowsBox)
+        lateinit var dialog: AlertDialog
+        fun rebuild() {
+            rowsBox.removeAllViews()
+            fun checkRow(label: String, checked: Boolean, onTap: () -> Unit) {
+                val row = Ui.row(this)
+                row.minimumHeight = dp(52)
+                row.setPadding(dp(16), dp(12), dp(16), dp(12))
+                row.background = Ui.rippleCard(
+                    this, if (checked) pal.cardAlt else pal.card, 18f)
+                row.isClickable = true
+                row.contentDescription =
+                    "$label, ${if (checked) "shown" else "hidden"}"
+                row.layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    bottomMargin = dp(8)
+                }
+                row.addView(Ui.text(
+                    this, if (checked) "✓" else "", 16f,
+                    Logic.accentTextOn(pal.accent, pal.cardAlt, pal.text),
+                    bold = true, gravity = Gravity.CENTER
+                ).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(32), -2)
+                })
+                row.addView(Ui.text(this, label, 15f, pal.text, bold = true)
+                    .apply {
+                        layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+                    })
+                row.setOnClickListener { onTap(); rebuild() }
+                rowsBox.addView(row)
+            }
+            checkRow("All", draft.size == 3) {
+                draft = if (draft.size == 3) mutableSetOf()
+                    else mutableSetOf("I", "W", "E")
+            }
+            checkRow("Info", "I" in draft) {
+                if ("I" in draft) draft.remove("I") else draft.add("I")
+            }
+            checkRow("Warning", "W" in draft) {
+                if ("W" in draft) draft.remove("W") else draft.add("W")
+            }
+            checkRow("Error", "E" in draft) {
+                if ("E" in draft) draft.remove("E") else draft.add("E")
+            }
+            if (draft.isEmpty()) rowsBox.addView(Ui.text(
+                this, "Tick at least one level, or tap Clear to show all.",
+                13f, pal.danger
+            ))
+            val btns = Ui.row(this)
+            btns.addView(Ui.text(
+                this, "Clear", 15f, pal.text, bold = true,
+                gravity = Gravity.CENTER
+            ).apply {
+                background = Ui.rippleCard(this@MainActivity, pal.cardAlt, 999f)
+                setPadding(dp(8), dp(14), dp(8), dp(14))
+                minimumHeight = dp(52)
+                isClickable = true
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    rightMargin = dp(5)
+                }
+                setOnClickListener {
+                    draft = mutableSetOf("I", "W", "E"); rebuild()
+                }
+            })
+            btns.addView(Ui.text(
+                this, "Apply", 15f,
+                if (draft.isEmpty()) pal.muted else pal.onAccent,
+                bold = true, gravity = Gravity.CENTER
+            ).apply {
+                background = Ui.rippleCard(
+                    this@MainActivity,
+                    if (draft.isEmpty()) pal.cardAlt else pal.accent, 999f)
+                setPadding(dp(8), dp(14), dp(8), dp(14))
+                minimumHeight = dp(52)
+                isClickable = draft.isNotEmpty()
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                    leftMargin = dp(5)
+                }
+                setOnClickListener {
+                    if (draft.isNotEmpty()) {
+                        diagLogLevels = draft.toSet()
+                        dialog.dismiss()
+                        show(Screen.DIAGNOSTICS, keepScroll = true)
+                    }
+                }
+            })
+            rowsBox.addView(btns)
+        }
+        rebuild()
+        dialog = AlertDialog.Builder(this).setView(box).create()
+        dialog.setOnShowListener { Ui.styleDialog(dialog, pal) }
+        dialog.show()
+    }
+
     private fun buildDiagnostics(content: LinearLayout) {
         val snap = Battery.snapshot(this)
         val card = Ui.card(this, pal)
@@ -3817,6 +4322,66 @@ class MainActivity : Activity() {
         )
         card.addView(Ui.labelValue(this, pal, "App", appVersionLabel()))
         content.addView(card)
+
+        // Background health (v0.4.35): a stale notification
+        // must show its reason here, never silently look fresh.
+        val health = Ui.card(this, pal)
+        health.addView(Ui.cardTitle(this, pal, "Background health"))
+        health.addView(Ui.spacer(this, 6))
+        val healthRows = backgroundHealthRowsNow()
+        for ((label, value) in healthRows) {
+            health.addView(Ui.labelValue(this, pal, label, value))
+        }
+        if (healthRows.any {
+                it.first == "Battery optimization" &&
+                    it.second == "Not exempt"
+            }
+        ) {
+            health.addView(Ui.spacer(this, 8))
+            health.addView(Ui.text(this,
+                "Battery optimization can stop MiraVolt in the " +
+                    "background, so the notification may go stale. " +
+                    "Set MiraVolt to not be optimized for reliable " +
+                    "updates.",
+                13f, pal.muted))
+            health.addView(Ui.spacer(this, 8))
+            // Opens the system list only; no permission is
+            // requested and nothing is changed for the user.
+            health.addView(actionButton("Open battery settings") {
+                try {
+                    startActivity(Intent(
+                        Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                    ))
+                } catch (_: Exception) {
+                    try {
+                        startActivity(Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        ))
+                    } catch (_: Exception) {
+                        toast("Could not open battery settings")
+                    }
+                }
+            })
+        }
+        if (Watchdog.exactAlarmGranted(this) == false) {
+            health.addView(Ui.spacer(this, 8))
+            health.addView(Ui.text(this,
+                "Exact alarm is not allowed, so Android and ColorOS " +
+                    "can delay MiraVolt's 10-minute watchdog update " +
+                    "for hours while the screen is off. Allow " +
+                    "Alarms and reminders for MiraVolt for " +
+                    "on-time updates. MiraVolt works without " +
+                    "it, just less exactly.",
+                13f, pal.muted))
+            health.addView(Ui.spacer(this, 8))
+            health.addView(actionButton("Allow exact alarm") {
+                openExactAlarmSettings()
+            })
+        }
+        content.addView(health)
+
+        buildDiagLogCard(content)
 
         val raw = Ui.card(this, pal)
         raw.addView(Ui.cardTitle(this, pal, "Battery raw values"))
@@ -3882,6 +4447,10 @@ class MainActivity : Activity() {
                 appendLine("Raw EXTRA_VOLTAGE: ${snap.rawVoltageMv}")
                 appendLine("Design capacity: ${Battery.designCapacityMah(this@MainActivity)} mAh")
                 appendLine("Health: ${snap.healthLabel}, Technology: ${snap.technology}")
+                appendLine("Background health:")
+                for ((label, value) in backgroundHealthRowsNow()) {
+                    appendLine("$label: $value")
+                }
             }
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("MiraVolt diagnostics", text))
@@ -4214,7 +4783,7 @@ class MainActivity : Activity() {
         })
         card.addView(Ui.spacer(this, 6))
         card.addView(Ui.text(this,
-            "Red = drain-heavy day, green = charge-heavy, violet = mixed. " +
+            "Red = drain-heavy day, green = charge-heavy, accent colour = mixed. " +
                 "Darker = more movement. Tap a day for detail.",
             12f, pal.muted))
         return card
@@ -4802,16 +5371,19 @@ class MainActivity : Activity() {
         val begin = (System.currentTimeMillis() - 24L * 3600 * 1000) /
             3600000L * 3600000L
         val stats = queryUsageCached(begin)
+        val fgTotals = usageTotals(begin)
         val activities = stats
             .filter { it.packageName != packageName }
             .groupBy { it.packageName }
             .map { (pkg, list) ->
                 SmartLogic.AppActivity(
                     pkg = pkg,
-                    foregroundMs = list.sumOf { it.totalTimeInForeground },
+                    // Events union per app; bucket sums double-count.
+                    foregroundMs = fgTotals.perAppMs[pkg] ?: 0L,
                     visibleMs = if (Build.VERSION.SDK_INT >= 29)
-                        list.sumOf { it.totalTimeVisible } else 0L,
-                    foregroundServiceMs = list.sumOf { it.totalTimeForegroundServiceUsed }
+                        list.maxOf { it.totalTimeVisible } else 0L,
+                    foregroundServiceMs =
+                        list.maxOf { it.totalTimeForegroundServiceUsed }
                 )
             }
         val vampires = SmartLogic.rankVampires(activities)
@@ -4904,7 +5476,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** One-page PDF battery report (original layout, violet accent). */
+    /** One-page PDF battery report (title in the chosen accent). */
     private fun writeReportPdf(out: java.io.OutputStream) {
         val doc = android.graphics.pdf.PdfDocument()
         val page = doc.startPage(
@@ -4916,11 +5488,11 @@ class MainActivity : Activity() {
             typeface = Fonts.body(this@MainActivity, true)
         }
         val bodyPaint = android.graphics.Paint().apply {
-            textSize = 13f; color = 0xFF211631.toInt()
+            textSize = 13f; color = 0xFF1B1B1B.toInt()
             typeface = Fonts.body(this@MainActivity, false)
         }
         val mutedPaint = android.graphics.Paint().apply {
-            textSize = 11f; color = 0xFF5C4E73.toInt()
+            textSize = 11f; color = 0xFF5A5A5A.toInt()
             typeface = Fonts.mono(this@MainActivity, false)
         }
         canvas.drawText("MiraVolt battery report", 48f, 72f, titlePaint)

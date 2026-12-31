@@ -31,15 +31,15 @@ class V0430Test {
             sample(0, 87, true, 6150),
             sample(60, 81, false, 5726)
         )
+        // v0.4.36: a 60m gap is not observed; total stays
+        // honest, no invented active/idle rate.
         val period = Logic.periodStats(samples, 0, 60 * min, false, 7070)
-        assertEquals(30 * min, period.screenOnMs)
-        assertEquals(3.0f, period.screenOnPercent!!, 0.15f)
+        assertEquals(60 * min, period.unknownMs)
+        assertEquals(6.0f, period.unknownPercent!!, 0.15f)
+        assertEquals(6.0f, period.totalPercent!!, 0.15f)
         val drain = Logic.drainStats(samples, 7070)
-        assertNotNull("active must not stay Measuring", drain.activePerHour)
-        assertNotNull(drain.idlePerHour)
-        // Same fraction both sides: rates agree within rounding.
-        assertEquals(drain.activePerHour!!, drain.idlePerHour!!, 0.3f)
-        assertEquals(6.0f, drain.activePerHour!!, 0.4f)
+        assertNull(drain.activePerHour)
+        assertNull(drain.idlePerHour)
     }
 
     @Test

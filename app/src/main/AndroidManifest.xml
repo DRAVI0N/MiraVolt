@@ -5,6 +5,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Optional (v0.4.36): exact 15-minute watchdog so the
+         notification updates on time in Doze. User grants it
+         in system settings from Diagnostics guidance; the app
+         works without it on inexact lanes. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions"
         xmlns:tools="http://schemas.android.com/tools" />
@@ -70,12 +75,27 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.BATTERY_LOW" />
                 <action android:name="android.intent.action.BATTERY_OKAY" />
+                <!-- Install-over resurrects lanes (v0.4.38):
+                     updating kills the service + wake receiver. -->
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 
         <receiver
             android:name=".WatchdogReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".NotifDismissReceiver"
+            android:exported="false" />
+
+        <!-- Second background lane (v0.4.35): persisted periodic
+             job. BIND_JOB_SERVICE is the system bind permission
+             for job services, not a user-facing permission. -->
+        <service
+            android:name=".MonitorJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

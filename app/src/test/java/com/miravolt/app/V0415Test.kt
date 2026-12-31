@@ -64,8 +64,8 @@ class V0415Test {
         )
         assertEquals(1f, flat.totalPercent!!, 0.15f)
         assertEquals(75f, flat.totalMah!!, 1f)
-        assertEquals(1f, flat.screenOffPercent!!, 0.15f)
-        assertEquals(75f, flat.screenOffMah!!, 1f)
+        assertEquals(1f, flat.unknownPercent!!, 0.15f)
+        assertEquals(75f, flat.unknownMah!!, 1f)
         // Charging direction, capacity unknown, flat level.
         val charging = Logic.periodStats(
             listOf(

@@ -69,20 +69,24 @@ object Theme {
             } catch (_: Exception) { }
         }
         val onAccent = Logic.onAccentFor(accent)
-        val base = when (mode) {
-            "dark" -> dark(accent, onAccent)
-            // AMOLED MiraHz values: bg black, card #0C0C0C, inner
-            // #171717, dock/header #101010, sheet #050505, neutral
-            // text #EDEDED / muted #A6A6A6. Accent stays MiraVolt's.
-            "amoled" -> Palette(
-                0xFF000000.toInt(), 0xFF0C0C0C.toInt(), 0xFF171717.toInt(),
-                0xFFEDEDED.toInt(), 0xFFA6A6A6.toInt(), accent, onAccent, true,
-                0xFF5FD08A.toInt(), 0xFFFFB74D.toInt(), 0xFFFF8A80.toInt(),
-                sheet = 0xFF050505.toInt(), dock = 0xFF101010.toInt()
-            )
-            "light" -> light(accent, onAccent)
-            else -> if (systemDark) dark(accent, onAccent) else light(accent, onAccent)
+        // v0.4.36: surfaces derive from the accent (Logic
+        // .surfacesFor) in Light/Dark/AMOLED — no fixed violet
+        // tint left when the accent changes.
+        val surfMode = when (mode) {
+            "dark" -> "dark"
+            "amoled" -> "amoled"
+            "light" -> "light"
+            else -> if (systemDark) "dark" else "light"
         }
+        val surf = Logic.surfacesFor(accent, surfMode)
+        val base = Palette(
+            surf.bg, surf.card, surf.cardAlt, surf.text, surf.muted,
+            accent, onAccent, surfMode != "light",
+            if (surfMode == "light") 0xFF1B7A43.toInt() else 0xFF5FD08A.toInt(),
+            if (surfMode == "light") 0xFFA85400.toInt() else 0xFFFFB74D.toInt(),
+            if (surfMode == "light") 0xFFC62828.toInt() else 0xFFFF8A80.toInt(),
+            sheet = surf.sheet, dock = surf.dock
+        )
         Ui.currentAccent = accent
         return base.copy(
             glass = Store.glassOn(ctx),
@@ -93,18 +97,6 @@ object Theme {
         )
     }
 
-    // Violet-tinted plum neutrals (DESIGN_PLAN.md); contrast >= 4.5:1 verified.
-    private fun dark(accent: Int, onAccent: Int) = Palette(
-        0xFF14101D.toInt(), 0xFF211A30.toInt(), 0xFF2E2442.toInt(),
-        0xFFF3EEFC.toInt(), 0xFFC4B8DC.toInt(), accent, onAccent, true,
-        0xFF5FD08A.toInt(), 0xFFFFB74D.toInt(), 0xFFFF8A80.toInt()
-    )
-
-    private fun light(accent: Int, onAccent: Int) = Palette(
-        0xFFF6F2FC.toInt(), 0xFFFFFFFF.toInt(), 0xFFE9E0F7.toInt(),
-        0xFF211631.toInt(), 0xFF5C4E73.toInt(), accent, onAccent, false,
-        0xFF1B7A43.toInt(), 0xFFA85400.toInt(), 0xFFC62828.toInt()
-    )
 }
 
 fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

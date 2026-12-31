@@ -103,7 +103,7 @@ class V030Test {
     @Test
     fun onAccentPicksReadableText() {
         // Amber accent: white text fails contrast, dark text must be chosen.
-        assertEquals(0xFF211631.toInt(), Logic.onAccentFor(0xFFF9A825.toInt()))
+        assertEquals(0xFF1B1B1B.toInt(), Logic.onAccentFor(0xFFF9A825.toInt()))
         // Violet accent: white text.
         assertEquals(0xFFFFFFFF.toInt(), Logic.onAccentFor(0xFF7C00E6.toInt()))
         assertEquals(0xFFFFFFFF.toInt(), Logic.onAccentFor(0xFF1B5E20.toInt()))

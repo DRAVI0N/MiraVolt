@@ -16,8 +16,22 @@ object Logic {
         val chargeMah: Int? = null, // remaining charge counter, if reported
         val watts: Float = 0f, // live power at sample time; 0 = not reported (v0.3)
         val voltageMv: Int = 0, // v0.4.9: battery voltage; 0 = not reported
-        val voltageCoarse: Boolean = false // true = whole-volts only (OPPO)
-    )
+        val voltageCoarse: Boolean = false, // true = whole-volts only (OPPO)
+        // v0.4.37 period identity: plugged state at sample time
+        // (-1 = old row, unknown) and monotonic clock bases, so
+        // the period and deep sleep derive from history across
+        // service restart / install-over instead of resetting.
+        val plugged: Int = -1,
+        val elapsedMs: Long = -1L,
+        val uptimeMs: Long = -1L
+    ) {
+        /** Charge side of the period: plug state wins over the
+         *  charging status (status flickers, plugged-not-charging
+         *  at a charge limit is still plugged in). Old rows have
+         *  no plug state and fall back to the charging flag. */
+        val periodSide: Boolean
+            get() = if (plugged >= 0) plugged != 0 else charging
+    }
 
     data class Session(
         val start: Long,
@@ -1456,13 +1470,14 @@ object Logic {
         for (i in 0 until sorted.size - 1) {
             val a = sorted[i]; val b = sorted[i + 1]
             val dt = b.t - a.t
-            // Segments up to 2h count (v0.4.30): discarding >30m
-            // segments while periodStats split them left Active
-            // drain on "Measuring" beside a real Screen on split
-            // (2026-12-28 screenshot: Screen on 30m 2.9%, Active
-            // Measuring, Idle 8.1%/h). Longer gaps are unobserved.
-            if (dt <= 0 || dt > 2 * 60 * 60 * 1000L) continue
-            if (a.charging || b.charging) continue
+            // v0.4.36: only observed segments (<=30m) feed a
+            // %/h rate. The 2026-12-30 phone test had a 2h20m
+            // sample gap; splitting that gap by guess produced
+            // a firm-looking Screen off 10.3%/h with no samples
+            // behind it. Long gaps are "not observed" (see
+            // periodStats unknown bucket), never a rate.
+            if (dt <= 0 || dt > OBSERVED_SEGMENT_MAX_MS) continue
+            if (a.periodSide || b.periodSide) continue
             val levelDrop = a.level - b.level
             if (levelDrop < 0) continue
             // Charge-counter deltas give fractional % long before the
@@ -1471,17 +1486,16 @@ object Logic {
             val counterDropPct = counterDropPct(a, b, capacityMah, levelDrop)
             val drop = counterDropPct ?: levelDrop.toFloat()
             totalDrop += levelDrop; totalDropPct += drop
-            // Same fraction as periodStats: screen-on time in a
-            // long segment caps at 30m, the rest is screen-off,
-            // and the drop splits by that same fraction so the
-            // drain line and the screen split never disagree.
-            val onMs = if (a.screenOn) min(dt, 30 * 60 * 1000L) else 0L
-            val onFrac = onMs.toFloat() / dt
-            activeDrop += drop * onFrac
-            activeHours += onMs / 3600000f
-            screenOnMs += onMs
-            idleDrop += drop * (1f - onFrac)
-            idleHours += (dt - onMs) / 3600000f
+            // Observed segment: attributed to the screen state
+            // at its start, same rule as periodStats.
+            if (a.screenOn) {
+                activeDrop += drop
+                activeHours += dt / 3600000f
+                screenOnMs += dt
+            } else {
+                idleDrop += drop
+                idleHours += dt / 3600000f
+            }
         }
         fun rate(drop: Float, hours: Float): Float? = when {
             hours >= 0.05f -> drop / hours
@@ -1502,6 +1516,26 @@ object Logic {
     const val NOTIF_MAX_STALE_MS = 15 * 60 * 1000L
 
     /**
+     * Watchdog / one-off job cadence (v0.4.38). The chain used
+     * to run at exactly the 15-minute stale bound, so a single
+     * Doze/ColorOS deferral (2026-12-31 screenshot: 40 minutes
+     * old) broke the bound by the whole deferral. 10 minutes
+     * leaves one deferral of slack inside the same bound.
+     */
+    const val WATCHDOG_INTERVAL_MS = 10 * 60 * 1000L
+
+    /** Exact-alarm banner nag limit: dismiss = remind tomorrow. */
+    const val EXACT_ALARM_SNOOZE_MS = 24 * 60 * 60 * 1000L
+
+    /** A watchdog fire this late counts as deferred (v0.4.38). */
+    const val WATCHDOG_DEFERRED_MS = 2 * 60 * 1000L
+
+    /** Longest sample gap still treated as observed (v0.4.36).
+     *  Sampling runs every 5m in the service plus battery
+     *  events, so >30m means the engine was not running. */
+    const val OBSERVED_SEGMENT_MAX_MS = 30 * 60 * 1000L
+
+    /**
      * Screen-off refresh gate (v0.4.30). "Don't update when
      * screen is off" used to skip every refresh while dark, so
      * the lockscreen showed an 80-minute-old notification
@@ -1519,6 +1553,194 @@ object Logic {
         return ageMs >= NOTIF_MAX_STALE_MS
     }
 
+    /** Why a notification refresh posted or was skipped. */
+    enum class RefreshDecision {
+        POST, SKIP_SCREEN_OFF_GATE, SKIP_THROTTLE, SKIP_MIN_INTERVAL
+    }
+
+    /**
+     * One refresh decision with its reason (v0.4.38), so every
+     * skip lands in the diagnostics log with its cause instead
+     * of a silently stale notification. Same rules as before,
+     * plus [bypassGate]: wake (screen on / unlock) and service
+     * (re)start always post, even when the snapshot still reads
+     * screen-off in the SCREEN_ON race or the restart happens
+     * dark at the same level — the old code let the gate skip
+     * those forced refreshes and left the basic/old copy up.
+     * The plain ticker force still respects the gate (battery
+     * saving), bounded by the 15-minute age rule.
+     */
+    fun refreshDecision(
+        screenOn: Boolean, noUpdateScreenOff: Boolean,
+        plugFlip: Boolean, levelChanged: Boolean, ageMs: Long,
+        force: Boolean, bypassGate: Boolean,
+        significant: Boolean, refreshMs: Long
+    ): RefreshDecision {
+        if (!bypassGate && !shouldRefreshNotification(
+                screenOn, noUpdateScreenOff, plugFlip,
+                levelChanged, ageMs
+            )
+        ) return RefreshDecision.SKIP_SCREEN_OFF_GATE
+        if (!force && !significant && ageMs < refreshMs)
+            return RefreshDecision.SKIP_THROTTLE
+        if (!force && ageMs < minOf(10000L, refreshMs) && !plugFlip)
+            return RefreshDecision.SKIP_MIN_INTERVAL
+        return RefreshDecision.POST
+    }
+
+    /**
+     * Exact-alarm banner (v0.4.38): shown on Home on every open
+     * while the permission is missing and monitoring is on,
+     * because without it Doze/ColorOS can defer updates for
+     * far longer than the stale bound and the guidance used to
+     * hide inside Diagnostics. Dismiss snoozes it for a day
+     * (nag limit); the Settings/Permissions rows and the
+     * Diagnostics button stay visible regardless. Null =
+     * Android below 12, exact alarms need no grant.
+     */
+    fun exactAlarmBannerVisible(
+        exactGranted: Boolean?, monitoring: Boolean,
+        snoozedUntilMs: Long, nowMs: Long
+    ): Boolean =
+        exactGranted == false && monitoring && nowMs >= snoozedUntilMs
+
+    /**
+     * App standby bucket label (v0.4.38). UsageStatsManager
+     * bucket values: 5 exempted, 10 active, 20 working set,
+     * 30 frequent, 40 rare, 45 restricted. Rare/restricted is
+     * where alarms and jobs get deferred for hours, so the
+     * bucket belongs in Background health and the log.
+     */
+    fun standbyBucketLabel(bucket: Int): String = when {
+        bucket <= 0 -> "Unknown"
+        bucket <= 5 -> "Exempted"
+        bucket <= 10 -> "Active"
+        bucket <= 20 -> "Working set"
+        bucket <= 30 -> "Frequent"
+        bucket <= 40 -> "Rare (updates can be delayed)"
+        else -> "Restricted (updates can be delayed)"
+    }
+
+    fun standbyBucketRisky(bucket: Int): Boolean = bucket >= 40
+
+    /** Watchdog lateness vs its stored elapsed trigger. */
+    fun watchdogLatenessMs(
+        expectedElapsedMs: Long, actualElapsedMs: Long
+    ): Long =
+        if (expectedElapsedMs <= 0L) 0L
+        else maxOf(0L, actualElapsedMs - expectedElapsedMs)
+
+    /**
+     * Stale recovery (v0.4.38): any lane entry (app open,
+     * resume, watchdog, job) posts directly when the copy is
+     * at/past the stale bound or was never posted, instead of
+     * trusting a possibly-blocked service restart to do it.
+     */
+    fun staleRecoveryDue(lastNotifMs: Long, nowMs: Long): Boolean =
+        lastNotifMs <= 0L || nowMs - lastNotifMs >= NOTIF_MAX_STALE_MS
+
+    /**
+     * Watchdog schedule decision (v0.4.35). The one-shot alarm
+     * chain stores its next wall-clock trigger; schedule() must
+     * be idempotent so every ensureService/onCreate does NOT
+     * push the trigger another 15 minutes out (that reset, on
+     * top of an inexact repeating alarm Doze/ColorOS can defer
+     * for hours, left the lockscreen copy 3 hours old).
+     * Schedule only when nothing is pending (0), the pending
+     * trigger is already due, or it is absurdly far ahead
+     * (clock moved backwards / stale value) — a sane future
+     * trigger is left exactly as it is.
+     */
+    fun watchdogShouldSchedule(
+        nextTriggerMs: Long, nowMs: Long,
+        intervalMs: Long = WATCHDOG_INTERVAL_MS
+    ): Boolean {
+        if (nextTriggerMs <= nowMs) return true
+        return nextTriggerMs > nowMs + intervalMs + 60_000L
+    }
+
+    /** Human age of a background event: "just now", "4m ago",
+     *  "3h 12m ago", "2d 3h ago". Future stamps (clock change)
+     *  read "just now", never a negative age. */
+    fun ageText(eventMs: Long, nowMs: Long): String {
+        val ageMs = nowMs - eventMs
+        if (eventMs <= 0L) return "never"
+        if (ageMs < 60_000L) return "just now"
+        return formatDuration(ageMs) + " ago"
+    }
+
+    /**
+     * Background health rows (v0.4.35), one source for the
+     * Diagnostics card and the copied diagnostics text, so a
+     * stale notification shows its reason (service dead,
+     * watchdog/job not firing, battery optimization not
+     * exempt) instead of silently looking fresh.
+     */
+    fun backgroundHealthRows(
+        serviceOn: Boolean,
+        lastNotifMs: Long, lastWatchdogMs: Long,
+        lastJobMs: Long, lastServiceMs: Long,
+        batteryExempt: Boolean, nowMs: Long,
+        formatTime: (Long) -> String,
+        lastSampleMs: Long = 0L,
+        exactAlarmGranted: Boolean? = null,
+        nextWatchdogMs: Long = 0L,
+        gapHistory: String = "",
+        standbyBucket: Int = 0,
+        notificationsEnabled: Boolean? = null
+    ): List<Pair<String, String>> {
+        fun event(ms: Long): String =
+            if (ms <= 0L) "Never"
+            else "${formatTime(ms)} (${ageText(ms, nowMs)})"
+        val rows = mutableListOf(
+            "Service" to if (serviceOn) "On" else "Off",
+            "Last notification update" to event(lastNotifMs),
+            "Last sample" to event(lastSampleMs),
+            "Last watchdog" to event(lastWatchdogMs),
+            "Last background job" to event(lastJobMs),
+            "Service heartbeat" to event(lastServiceMs),
+            "Exact alarm" to when (exactAlarmGranted) {
+                true -> "Allowed"
+                false -> "Not allowed (updates can be delayed)"
+                null -> "Not needed on this Android version"
+            },
+            "Next watchdog" to
+                if (nextWatchdogMs <= 0L) "Not scheduled"
+                else formatTime(nextWatchdogMs),
+            "Battery optimization" to
+                if (batteryExempt) "Exempt" else "Not exempt",
+            // v0.4.38: the two silent-stale causes that were
+            // invisible here — rare/restricted standby bucket
+            // (alarms/jobs deferred) and notifications turned
+            // off in system settings (notify() no-ops).
+            "App standby bucket" to standbyBucketLabel(standbyBucket),
+            "Notifications" to when (notificationsEnabled) {
+                true -> "Allowed"
+                false -> "Not allowed (notification cannot show)"
+                null -> "Unknown"
+            }
+        )
+        if (gapHistory.isNotEmpty())
+            rows.add("Recent sample gaps" to gapHistory)
+        return rows
+    }
+
+    /** Gap history text from stored "startMs,gapMs;..." entries. */
+    fun gapHistoryText(
+        raw: String, formatTime: (Long) -> String
+    ): String {
+        val parts = raw.split(";").mapNotNull { entry ->
+            val f = entry.split(",")
+            if (f.size != 2) null else {
+                val start = f[0].toLongOrNull() ?: return@mapNotNull null
+                val gap = f[1].toLongOrNull() ?: return@mapNotNull null
+                if (start <= 0 || gap <= 0) null
+                else "${formatTime(start)} (${formatDuration(gap)})"
+            }
+        }
+        return parts.takeLast(5).reversed().joinToString(", ")
+    }
+
     /**
      * Period-split drain fallback %/h (v0.4.30): when segment
      * drain has too little observed time, the period screen
@@ -1527,6 +1749,9 @@ object Logic {
      * Needs 5m+ on that side and a real percent.
      */
     fun periodDrainFallback(period: PeriodStats, screenOn: Boolean): Float? {
+        // Mostly-unobserved period: no fallback rate (v0.4.36).
+        if (period.unknownMs > period.screenOnMs + period.screenOffMs)
+            return null
         val ms = if (screenOn) period.screenOnMs else period.screenOffMs
         val pct = if (screenOn) period.screenOnPercent
             else period.screenOffPercent
@@ -1640,7 +1865,7 @@ object Logic {
         for (i in 0 until sorted.size - 1) {
             val a = sorted[i]; val b = sorted[i + 1]
             val dt = b.t - a.t
-            if (dt <= 0 || dt > 60 * 60 * 1000L) continue
+            if (dt <= 0 || dt > OBSERVED_SEGMENT_MAX_MS) continue
             // Both ends screen-off: a segment ending screen-on turned on
             // somewhere inside it, counting it all as idle dilutes the rate.
             if (a.charging || b.charging || a.screenOn || b.screenOn) continue
@@ -1962,12 +2187,19 @@ object Logic {
             val w = o["w"]
             val mv = o["mv"]
             val vc = o["vc"]
+            val pl = o["p"]; val el = o["e"]; val up = o["u"]
             if (t == null || l == null || c == null || temp == null ||
                 (s != null && s !is Boolean) ||
                 (mah != null && mah !is Number) ||
                 (w != null && w !is Number) ||
                 (mv != null && mv !is Number) ||
                 (vc != null && vc !is Boolean) ||
+                (pl != null && pl !is Number) ||
+                (el != null && el !is Number) ||
+                (up != null && up !is Number) ||
+                (pl is Number && !integralIn(pl, -1, 31)) ||
+                (el is Number && !integralIn(el, -1, MAX_STORED_TS)) ||
+                (up is Number && !integralIn(up, -1, MAX_STORED_TS)) ||
                 (mv is Number && !integralIn(mv, 0, 30000)) ||
                 !integralIn(t, 1, MAX_STORED_TS) ||
                 !integralIn(l, 0, 100) ||
@@ -1988,7 +2220,10 @@ object Logic {
                     (mah as? Number)?.toInt(),
                     (w as? Number)?.toFloat() ?: 0f,
                     (mv as? Number)?.toInt() ?: 0,
-                    vc as? Boolean ?: false
+                    vc as? Boolean ?: false,
+                    (pl as? Number)?.toInt() ?: -1,
+                    (el as? Number)?.toLong() ?: -1L,
+                    (up as? Number)?.toLong() ?: -1L
                 )
             )
         }
@@ -2082,6 +2317,18 @@ object Logic {
     fun serviceShouldRun(
         monitoringOn: Boolean, startAfterBoot: Boolean, isBootEvent: Boolean
     ): Boolean = monitoringOn && (!isBootEvent || startAfterBoot)
+
+    /**
+     * Background lanes (watchdog alarm + persisted job, v0.4.35):
+     * the persisted job survives reboot, so "Start measuring
+     * after boot" OFF is enforced with a persisted boot_blocked
+     * flag set at boot and cleared on app open / plug / Service
+     * toggle. While blocked, neither lane may sample, post the
+     * notification or restart the service.
+     */
+    fun backgroundLaneAllowed(
+        monitoringOn: Boolean, bootBlocked: Boolean
+    ): Boolean = monitoringOn && !bootBlocked
 
 
 
@@ -2327,7 +2574,12 @@ object Logic {
         val screenOffSpeedPerHour: Float?,
         val avgMa: Float?, val screenOnAvgMa: Float?, val screenOffAvgMa: Float?,
         val wearCycles: Float?, val efficiencyPercent: Float?,
-        val efficiencyNote: String
+        val efficiencyNote: String,
+        // v0.4.36 not-observed bucket (sample gap >30m): gain
+        // is real, screen state and speed are not invented.
+        val unknownPercent: Int = 0,
+        val unknownMah: Float? = null,
+        val unknownMs: Long = 0L
     )
 
     /**
@@ -2343,9 +2595,10 @@ object Logic {
         counterGainedMah: Float? = null
     ): ChargingDetail {
         val sorted = samples.filter { it.t >= sessionStartMs }.sortedBy { it.t }
-        var onPctF = 0f; var offPctF = 0f
-        var onMah = 0f; var offMah = 0f; var mahSeen = false
-        var onMs = 0L; var offMs = 0L
+        var onPctF = 0f; var offPctF = 0f; var unknownPctF = 0f
+        var onMah = 0f; var offMah = 0f; var unknownMah = 0f
+        var mahSeen = false
+        var onMs = 0L; var offMs = 0L; var unknownMs = 0L
         // Two passes (v0.4.12): first collect segments and learn
         // whether any sane counter segment exists. A glitch /
         // wrong-direction / missing-counter segment then falls back
@@ -2353,7 +2606,7 @@ object Logic {
         // but only when real counter evidence exists somewhere —
         // otherwise gainedMah stays honestly null, never a fake
         // design-implied 100% efficiency.
-        data class Seg(val onFrac: Float, val pct: Int, val mah: Float?)
+        data class Seg(val bucket: Int, val pct: Int, val mah: Float?)
         val segs = mutableListOf<Seg>()
         // One robust reference for segment + direct-gain guards
         // when design is unknown (v0.4.17): only charging
@@ -2388,19 +2641,34 @@ object Logic {
             // Long sparse gap (v0.4.12): split drain with the same
             // 30m screen-on cap fraction as periodStats instead of
             // dropping the whole segment (screen split read 0/0).
-            val onPartMs = if (a.screenOn) min(dt, 30 * 60 * 1000L) else 0L
-            onMs += onPartMs; offMs += dt - onPartMs
-            segs += Seg(onPartMs.toFloat() / dt, pct, mahDelta)
+            // v0.4.36: >30m gap is not observed (same rule as
+            // periodStats); its gain goes to unknown, never a
+            // guessed screen-off speed.
+            val bucket = when {
+                dt > OBSERVED_SEGMENT_MAX_MS -> 2
+                a.screenOn -> 0
+                else -> 1
+            }
+            when (bucket) {
+                0 -> onMs += dt
+                1 -> offMs += dt
+                else -> unknownMs += dt
+            }
+            segs += Seg(bucket, pct, mahDelta)
         }
         mahSeen = segs.any { it.mah != null }
         for (seg in segs) {
-            onPctF += seg.pct * seg.onFrac
-            offPctF += seg.pct * (1f - seg.onFrac)
+            when (seg.bucket) {
+                0 -> onPctF += seg.pct
+                1 -> offPctF += seg.pct
+                else -> unknownPctF += seg.pct
+            }
             val mah = seg.mah ?: if (mahSeen && designMah in 500..20000)
                 seg.pct * designMah / 100f else null
-            if (mah != null) {
-                onMah += mah * seg.onFrac
-                offMah += mah * (1f - seg.onFrac)
+            if (mah != null) when (seg.bucket) {
+                0 -> onMah += mah
+                1 -> offMah += mah
+                else -> unknownMah += mah
             }
         }
         val onPct = onPctF.roundToInt(); val offPct = offPctF.roundToInt()
@@ -2481,13 +2749,13 @@ object Logic {
         // screen state, so a direct gain can split by time
         // share; history covering half the session time cannot
         // split the unobserved half.
-        val coveredMs = onMs + offMs
+        val coveredMs = onMs + offMs + unknownMs
         val timePartial = duration > 0 &&
             coveredMs < duration - max(5 * 60000L, duration / 10)
         val gainedMah = directGain
             ?: if (mahSeen && !partialMah && !coveragePartial &&
-                onMah + offMah > 0
-            ) onMah + offMah else null
+                onMah + offMah + unknownMah > 0
+            ) onMah + offMah + unknownMah else null
         // Split must sum to gainedMah (v0.4.14 observation):
         // a partial sane segment plus a design-implied fallback
         // segment summed 1350 beside a measured direct gain of
@@ -2496,12 +2764,12 @@ object Logic {
         // Partial coverage (v0.4.15): the missing part's screen
         // state is unknown, so no split is invented for it.
         var splitMahSeen = mahSeen && !partialMah &&
-            !coveragePartial && onMah + offMah > 0
+            !coveragePartial && onMah + offMah + unknownMah > 0
         if (directGain != null && mahSeen && !partialMah &&
-            !coveragePartial && onMah + offMah > 0
+            !coveragePartial && onMah + offMah + unknownMah > 0
         ) {
-            val scale = directGain / (onMah + offMah)
-            onMah *= scale; offMah *= scale
+            val scale = directGain / (onMah + offMah + unknownMah)
+            onMah *= scale; offMah *= scale; unknownMah *= scale
             splitMahSeen = true
         }
         // Missing-mid-counter (v0.4.13): no segment had a sane
@@ -2521,20 +2789,23 @@ object Logic {
         // data with a sane counter reads null. Flat history
         // (segment gain 0, full time observed) still splits
         // by time share.
-        if ((!mahSeen || partialMah || onMah + offMah <= 0f) &&
+        if ((!mahSeen || partialMah || onMah + offMah + unknownMah <= 0f) &&
             !timePartial && gainedMah != null &&
             (!coveragePartial || segPctTotal == 0)
         ) {
-            val totalPctF = onPctF + offPctF
+            val totalPctF = onPctF + offPctF + unknownPctF
             when {
                 totalPctF > 0f -> {
                     onMah = gainedMah * onPctF / totalPctF
-                    offMah = gainedMah - onMah
+                    offMah = gainedMah * offPctF / totalPctF
+                    unknownMah = gainedMah - onMah - offMah
                     splitMahSeen = true
                 }
-                onMs + offMs > 0 -> {
-                    onMah = gainedMah * onMs / (onMs + offMs)
-                    offMah = gainedMah - onMah
+                onMs + offMs + unknownMs > 0 -> {
+                    val covered = onMs + offMs + unknownMs
+                    onMah = gainedMah * onMs / covered
+                    offMah = gainedMah * offMs / covered
+                    unknownMah = gainedMah - onMah - offMah
                     splitMahSeen = true
                 }
             }
@@ -2573,7 +2844,10 @@ object Logic {
             screenOnAvgMa = avgMa(if (splitMahSeen) onMah else null, onMs),
             screenOffAvgMa = avgMa(if (splitMahSeen) offMah else null, offMs),
             wearCycles = wear, efficiencyPercent = efficiency,
-            efficiencyNote = note
+            efficiencyNote = note,
+            unknownPercent = unknownPctF.roundToInt(),
+            unknownMah = if (splitMahSeen) unknownMah else null,
+            unknownMs = unknownMs
         )
     }
 
@@ -3374,74 +3648,346 @@ object Logic {
         val screenOnMs: Long, val screenOffMs: Long,
         val screenOnMah: Float?, val screenOffMah: Float?,
         val screenOnPercent: Float?, val screenOffPercent: Float?,
-        val totalMah: Float?, val totalPercent: Float?
+        val totalMah: Float?, val totalPercent: Float?,
+        // v0.4.36 not-observed bucket: sample gaps >30m. Its
+        // drain is real (counts in total) but its screen state
+        // is unknown, so it never feeds a screen on/off %/h.
+        val unknownMs: Long = 0L,
+        val unknownMah: Float? = null,
+        val unknownPercent: Float? = null
     )
 
+    /** Where a period start came from (v0.4.37). The label shown
+     *  to the user and written to the diagnostics log comes from
+     *  this, so "since unplug" is only claimed when it is true. */
+    enum class PeriodSource {
+        EVENT, HISTORY_TRANSITION, HISTORY_CONTINUOUS, FALLBACK
+    }
+
+    data class PeriodResolution(
+        val startMs: Long,
+        val source: PeriodSource,
+        // True only when the start is the real plug/unplug moment
+        // (recorded event, or a transition observed between two
+        // close samples). Derived/continuous/fallback starts are
+        // honest "recorded" windows, not unplug times.
+        val exactStartKnown: Boolean
+    ) {
+        fun windowLabel(charging: Boolean): String = when {
+            exactStartKnown && charging -> "since plug-in"
+            exactStartKnown -> "since unplug"
+            else -> "recorded"
+        }
+
+        fun sourceLabel(charging: Boolean): String = when (source) {
+            PeriodSource.EVENT ->
+                if (charging) "plug-in event" else "unplug event"
+            PeriodSource.HISTORY_TRANSITION -> "derived from history"
+            PeriodSource.HISTORY_CONTINUOUS ->
+                "derived from history (start not recorded)"
+            PeriodSource.FALLBACK -> "fallback (no history)"
+        }
+    }
+
     /**
-     * Start of the current charge/discharge period, validated
-     * against history (v0.4.11 screenshot bug: Used 36.9% in 6h20m
-     * an hour after charging to 69% — the stored period was stale
-     * because the charge/unplug flip was missed while the service
-     * was dead, and the stored start was trusted blindly).
-     * A charge event in history after [storedStart] (opposite-state
-     * samples, or a level jump against the period direction when
-     * the charge itself was never sampled) proves the stored start
-     * stale; the derived start wins. With no such event the stored
-     * start wins, even when it predates the kept history.
+     * Resolve the current charge/discharge period start from the
+     * stored start AND history (v0.4.37 screenshot bug: fresh
+     * notification, Used 0.0% in 0s since unplug after long
+     * unplugged use — a missed unplug while the service was dead
+     * made the first wake sample rewrite the period start to
+     * "now"; one status-flicker sample or a 2% gauge bounce did
+     * the same through the old derivation).
+     *
+     * Rules:
+     * - A real opposite run (2+ samples, or level/counter movement
+     *   proving a charge/discharge) is a boundary; a single
+     *   flicker/blip sample with no gain is ignored, so the
+     *   period survives it.
+     * - A missed charge seen only as level rising against the
+     *   period needs counter confirmation or a slow rise; a quick
+     *   2% recalibration bounce with a flat/falling counter does
+     *   not reset the period.
+     * - Stored start inside the transition gap (recorded at the
+     *   flip) is the exact event and wins. Stored start after
+     *   current-state samples already exist, with samples
+     *   continuous across it, is a reset-in-the-middle and loses
+     *   to the derived start — an already-reset period repairs
+     *   itself from history. Service restart, process kill and
+     *   install-over keep stored start + history, so the period
+     *   is identical after them.
+     * - No transition in history: the oldest continuous
+     *   current-state sample, labelled "recorded" because the
+     *   real unplug time is not known. No history at all:
+     *   fallback to now, also "recorded" — 0s only when there is
+     *   genuinely nothing recorded yet.
+     * [storedExactEvent] marks a stored start the user/event
+     * explicitly set (Reset battery stats, plug/unplug receiver);
+     * it wins over derivation.
+     */
+    fun resolvePeriod(
+        samples: List<Sample>, charging: Boolean, nowMs: Long,
+        storedStart: Long, storedExactEvent: Boolean = false
+    ): PeriodResolution {
+        val now = max(1L, nowMs)
+        val sorted = samples.filter { it.t in 1..now }
+            .sortedBy { it.t }
+        val storedValid = storedStart in 1..now
+        if (storedExactEvent && storedValid) return PeriodResolution(
+            storedStart, PeriodSource.EVENT, true
+        )
+
+        data class Boundary(
+            val derivedStart: Long, val gapStart: Long,
+            val firstCurrentT: Long?, val exactDerived: Boolean
+        )
+        val boundaries = mutableListOf<Boundary>()
+        val realOppositeIdx = mutableSetOf<Int>()
+
+        // Opposite runs: real only with corroboration.
+        var i = 0
+        while (i < sorted.size) {
+            if (sorted[i].periodSide == charging) { i++; continue }
+            var j = i
+            while (j + 1 < sorted.size &&
+                sorted[j + 1].periodSide != charging) j++
+            val run = sorted.subList(i, j + 1)
+            val prev = sorted.getOrNull(i - 1)
+            val next = sorted.getOrNull(j + 1)
+            // Movement in the opposite direction across the run:
+            // level gain while charging (discharge period), level
+            // drop while discharging (charge period).
+            val levelMove = if (!charging) {
+                val peak = run.maxOf { it.level }
+                peak - (prev?.level ?: run.first().level)
+            } else {
+                (prev?.level ?: run.first().level) -
+                    run.minOf { it.level }
+            }
+            val prevCounter = prev?.chargeMah
+            val runCounters = run.mapNotNull { it.chargeMah }
+            val counterKnown = prevCounter != null &&
+                runCounters.isNotEmpty()
+            val counterMove = if (counterKnown) {
+                if (!charging) runCounters.max() - prevCounter!!
+                else prevCounter!! - runCounters.min()
+            } else 0
+            // Counter evidence contradicting a charge (flat or
+            // falling counter while level claims +2) means gauge
+            // bounce / status flicker, not a charge (Chowkidar
+            // v0.4.37 attacks). A long opposite run still counts:
+            // hours at full battery have flat level and counter.
+            val runSpan = run.last().t - run.first().t
+            val sustained = next != null && prev != null &&
+                (if (!charging) next.level - prev.level
+                 else prev.level - next.level) >= 2
+            // Opposite run at the head of history (no sample
+            // before it): a level/counter drop or a long gap to
+            // the first current sample proves the flip happened
+            // in between, even from one charging sample — else a
+            // stored reset at wake reads 0s again (Chowkidar
+            // round 2). Exact moment unknown: recorded label.
+            val headDrop = if (prev == null && next != null) {
+                val lvl = if (!charging)
+                    run.last().level - next.level
+                else next.level - run.last().level
+                val ctr = if (run.last().chargeMah != null &&
+                    next.chargeMah != null)
+                    if (!charging)
+                        run.last().chargeMah!! - next.chargeMah!!
+                    else next.chargeMah!! - run.last().chargeMah!!
+                else 0
+                lvl >= 2 || ctr >= 75 ||
+                    next.t - run.last().t > OBSERVED_SEGMENT_MAX_MS
+            } else false
+            val real = counterMove >= 75 || headDrop ||
+                (run.size >= 2 && runSpan >= 15 * 60 * 1000L) ||
+                (levelMove >= 2 && (!counterKnown ||
+                    counterMove > 0) &&
+                    (run.size >= 2 || sustained)) ||
+                (run.size >= 2 && runSpan >= 5 * 60 * 1000L &&
+                    levelMove >= 1 &&
+                    (!counterKnown || counterMove > 0))
+            if (real) {
+                for (k in i..j) realOppositeIdx.add(k)
+                val gap = if (next != null) next.t - run.last().t
+                    else Long.MAX_VALUE
+                boundaries.add(
+                    if (next != null && gap <= OBSERVED_SEGMENT_MAX_MS &&
+                        (prev != null || run.size >= 2))
+                        Boundary(next.t, run.last().t, next.t, true)
+                    else if (next != null &&
+                        gap <= OBSERVED_SEGMENT_MAX_MS)
+                        Boundary(next.t, run.last().t, next.t, false)
+                    else
+                        // Flip inside a long unobserved gap (or not
+                        // sampled yet): start at the last opposite
+                        // sample so the gap reads "Not observed",
+                        // never a fake 0s since unplug.
+                        Boundary(run.last().t, run.last().t, next?.t, false)
+                )
+            }
+            i = j + 1
+        }
+
+        // Missed opposite movement inside current-state samples
+        // (charge never sampled as charging: plugged-not-charging
+        // status lag). Cumulative against-direction level move.
+        var extreme: Sample? = null
+        var prevCurrent: Sample? = null
+        for (idx in sorted.indices) {
+            val smp = sorted[idx]
+            if (idx in realOppositeIdx) { extreme = null; continue }
+            if (smp.periodSide != charging) continue // flicker
+            val ex = extreme
+            if (ex == null) {
+                extreme = smp
+            } else {
+                val against = if (charging) ex.level - smp.level
+                    else smp.level - ex.level
+                if (against >= 2) {
+                    val counterMove = if (ex.chargeMah != null &&
+                        smp.chargeMah != null)
+                        if (charging) ex.chargeMah - smp.chargeMah
+                        else smp.chargeMah - ex.chargeMah
+                    else null
+                    // Counter present: only its own movement
+                    // confirms; a flat/falling counter makes even
+                    // a 4% jump a gauge bounce. Counter absent:
+                    // slow rise, or a jump too big for a bounce.
+                    val confirmed =
+                        (counterMove != null && counterMove >= 75) ||
+                        (counterMove == null &&
+                            (smp.t - ex.t >= 10 * 60 * 1000L ||
+                                against >= 10))
+                    if (confirmed) {
+                        boundaries.add(Boundary(
+                            smp.t, prevCurrent?.t ?: ex.t, smp.t, false
+                        ))
+                        extreme = smp
+                    }
+                    // Unconfirmed quick bounce: keep the old
+                    // extreme; a later real charge still confirms
+                    // against it via the counter.
+                } else {
+                    extreme = if (charging) {
+                        if (smp.level > ex.level) smp else ex
+                    } else {
+                        if (smp.level < ex.level) smp else ex
+                    }
+                }
+            }
+            prevCurrent = smp
+        }
+
+        val currentSamples = sorted.filter { it.periodSide == charging }
+
+        // Stored start with current-state samples continuous
+        // across it cannot be a genuine flip (the phone was in
+        // this state right through it): it is a reset. A gap or
+        // a level/counter rise across it can be a real event.
+        fun storedLooksLikeEvent(): Boolean {
+            if (!storedValid) return false
+            val before = currentSamples.lastOrNull { it.t < storedStart }
+                ?: return true
+            if (storedStart - before.t > OBSERVED_SEGMENT_MAX_MS) {
+                // Long gap before the stored start: a genuine
+                // event recorded by the plug receiver and a
+                // wake-up reset look alike, unless the level
+                // proves a charge happened in the gap.
+                val after = currentSamples.firstOrNull {
+                    it.t >= storedStart }
+                if (after == null) return false
+                val levelRise = if (charging)
+                    before.level - after.level
+                else after.level - before.level
+                val counterRise = if (before.chargeMah != null &&
+                    after.chargeMah != null)
+                    if (charging) before.chargeMah - after.chargeMah
+                    else after.chargeMah - before.chargeMah
+                else 0
+                return levelRise >= 2 || counterRise >= 75
+            }
+            val after = currentSamples.firstOrNull { it.t >= storedStart }
+                ?: return false
+            val levelRise = if (charging) before.level - after.level
+            else after.level - before.level
+            val counterRise = if (before.chargeMah != null &&
+                after.chargeMah != null)
+                if (charging) before.chargeMah - after.chargeMah
+                else after.chargeMah - before.chargeMah
+            else 0
+            return levelRise >= 2 || counterRise >= 75
+        }
+
+        val boundary = boundaries.maxByOrNull { it.derivedStart }
+        if (boundary != null) {
+            if (storedValid && storedStart > boundary.gapStart) {
+                val firstCurrent = boundary.firstCurrentT
+                val inGap = firstCurrent == null ||
+                    storedStart < firstCurrent ||
+                    (storedStart == firstCurrent &&
+                        boundary.exactDerived)
+                if (inGap || (firstCurrent != null &&
+                        storedStart > firstCurrent &&
+                        storedLooksLikeEvent())) {
+                    return PeriodResolution(
+                        storedStart, PeriodSource.EVENT, true
+                    )
+                }
+            }
+            return PeriodResolution(
+                boundary.derivedStart.coerceIn(1, now),
+                PeriodSource.HISTORY_TRANSITION,
+                boundary.exactDerived
+            )
+        }
+
+        if (currentSamples.isEmpty()) {
+            if (storedValid &&
+                (sorted.isEmpty() || storedStart > sorted.last().t)
+            ) return PeriodResolution(
+                storedStart, PeriodSource.EVENT, true
+            )
+            return PeriodResolution(
+                sorted.lastOrNull()?.t ?: now,
+                PeriodSource.FALLBACK, false
+            )
+        }
+        val continuousStart = currentSamples.first().t
+        if (storedValid && storedStart < continuousStart) {
+            // Recorded event before the first kept sample: the
+            // period predates history, stored start stands
+            // (restart / install-over / pruned history).
+            return PeriodResolution(
+                storedStart, PeriodSource.EVENT, true
+            )
+        }
+        if (storedValid && storedStart == continuousStart) {
+            // Start equals the first sample with no exact-event
+            // marker: numbers stand, but the unplug moment itself
+            // was not recorded, so the label stays "recorded".
+            return PeriodResolution(
+                storedStart, PeriodSource.HISTORY_CONTINUOUS, false
+            )
+        }
+        if (storedValid && storedLooksLikeEvent()) {
+            return PeriodResolution(
+                storedStart, PeriodSource.EVENT, true
+            )
+        }
+        return PeriodResolution(
+            continuousStart, PeriodSource.HISTORY_CONTINUOUS, false
+        )
+    }
+
+    /**
+     * Start of the current charge/discharge period. Kept for
+     * existing callers; [resolvePeriod] also reports the source.
      */
     fun currentPeriodStart(
         samples: List<Sample>, charging: Boolean, nowMs: Long,
         storedStart: Long
-    ): Long {
-        val sorted = samples.filter { it.t in 1..nowMs }.sortedBy { it.t }
-        var derived = 0L
-        // Extreme level since the last reset, for cumulative
-        // against-direction movement (v0.4.12): a missed charge
-        // sampled in 1% steps (plugged not-charging / status lag)
-        // never shows a single 2% jump, but 64->65->66->67 is
-        // still a charge event the period must not span.
-        var extreme: Int? = null
-        for (i in sorted.indices) {
-            val smp = sorted[i]
-            if (smp.charging != charging) {
-                // Period begins at the first current-state sample
-                // after the opposite-state run (or at that sample
-                // when the flip has not been sampled yet).
-                derived = sorted.getOrNull(i + 1)?.t ?: smp.t
-                extreme = null
-            } else {
-                val ex = extreme
-                if (ex == null) {
-                    extreme = smp.level
-                } else {
-                    // Level moving against the period by 2%+ (single
-                    // jump or cumulative) = a missed opposite
-                    // period. 1% can be gauge recalibration; 2%+
-                    // resets honestly. While it keeps moving
-                    // against, derived keeps advancing to the peak.
-                    val against = if (charging) ex - smp.level
-                        else smp.level - ex
-                    if (against >= 2) {
-                        derived = smp.t
-                        // New period: extreme restarts at this
-                        // peak, or normal movement after it (still
-                        // above the old extreme) would keep
-                        // advancing the start forever.
-                        extreme = smp.level
-                    } else {
-                        extreme = if (charging) max(ex, smp.level)
-                            else min(ex, smp.level)
-                    }
-                }
-            }
-        }
-        return when {
-            derived > storedStart -> derived
-            storedStart in 1..nowMs -> storedStart
-            derived > 0 -> derived
-            else -> sorted.firstOrNull()?.t ?: nowMs
-        }.coerceIn(1, maxOf(1L, nowMs))
-    }
+    ): Long = resolvePeriod(samples, charging, nowMs, storedStart).startMs
 
     /**
      * Screen on/off split for the current charge/discharge period.
@@ -3454,16 +4000,57 @@ object Logic {
         samples: List<Sample>, startMs: Long, nowMs: Long,
         charging: Boolean, capacityMah: Int
     ): PeriodStats {
-        val sorted = samples.filter { it.t in startMs..nowMs }.sortedBy { it.t }
-        var onMs = 0L
-        var onMah = 0f; var offMah = 0f; var mahSeen = false
+        val rawSorted = samples.filter { it.t in startMs..nowMs }
+            .sortedBy { it.t }
+        // Splice out a short no-gain opposite-side run flanked
+        // by current-side samples (status flicker, one or more
+        // samples): counting segments into/out of it credits
+        // the bounce on the way down but never on the way up,
+        // inflating Used by the bounce size (Chowkidar rounds
+        // 2-3). The spliced segment reconciles level and
+        // counter across the flicker. A run with real counter
+        // gain or a long span is a real charge and stays.
+        val splicedIdx = mutableSetOf<Int>()
+        var ri = 0
+        while (ri < rawSorted.size) {
+            if (rawSorted[ri].periodSide == charging) { ri++; continue }
+            var rj = ri
+            while (rj + 1 < rawSorted.size &&
+                rawSorted[rj + 1].periodSide != charging) rj++
+            val prevS = rawSorted.getOrNull(ri - 1)
+            val nextS = rawSorted.getOrNull(rj + 1)
+            if (prevS?.periodSide == charging &&
+                nextS?.periodSide == charging) {
+                val runSpan = rawSorted[rj].t - rawSorted[ri].t
+                val counters = (ri..rj).mapNotNull {
+                    rawSorted[it].chargeMah }
+                val counterGain = if (prevS.chargeMah != null &&
+                    counters.isNotEmpty())
+                    if (!charging) counters.max() - prevS.chargeMah!!
+                    else prevS.chargeMah!! - counters.min()
+                else 0
+                if (runSpan < 15 * 60 * 1000L && counterGain < 75) {
+                    for (k in ri..rj) splicedIdx.add(k)
+                }
+            }
+            ri = rj + 1
+        }
+        val sorted = rawSorted.filterIndexed { idx, _ ->
+            idx !in splicedIdx
+        }
+        var onMs = 0L; var offMs = 0L
+        var onMah = 0f; var offMah = 0f; var unknownMah = 0f
+        var mahSeen = false
         var onPctLevel = 0f; var offPctLevel = 0f
+        var unknownPctLevel = 0f
         var onDroppedPct = 0f; var offDroppedPct = 0f
+        var unknownDroppedPct = 0f
         // Counter-implied % of sane segments (v0.4.15 hole 2):
         // capacity unknown, % came from level only while mAh
         // came from the counter, so a flat level with a sane
         // 75 mAh drop read "0.0% (75 mAh)".
         var onCounterPct = 0f; var offCounterPct = 0f
+        var unknownCounterPct = 0f
         // One guard/% reference for the whole period (v0.4.15):
         // deriving it per segment let a counter reset distort
         // the next segment's reference (4000 mAh at 79% implied
@@ -3479,10 +4066,22 @@ object Logic {
             val a = sorted[i]; val b = sorted[i + 1]
             val dt = b.t - a.t
             if (dt <= 0) continue
-            // Opposite-state segment (stale samples from before a
-            // charge event): its drain/time is not this period's.
-            if (a.charging != charging || b.charging != charging) continue
-            if (a.screenOn) onMs += min(dt, 30 * 60 * 1000L)
+            // Both-opposite segment: not this period at all.
+            // Mixed segment (transition into/out of the period,
+            // e.g. last charging sample to the wake sample after
+            // a missed unplug): its net drain is this period's
+            // unknown-bucket estimate — skipping it read Used
+            // 0.0% after a -8% gap (Chowkidar v0.4.37).
+            if (a.periodSide != charging &&
+                b.periodSide != charging) continue
+            val mixed = a.periodSide != charging ||
+                b.periodSide != charging
+            // v0.4.36: >30m gap = not observed. Its time and
+            // drain go to the unknown bucket, not screen-off.
+            val observed = dt <= OBSERVED_SEGMENT_MAX_MS && !mixed
+            if (observed) {
+                if (a.screenOn) onMs += dt else offMs += dt
+            }
             val levelDelta = if (charging) b.level - a.level
                 else a.level - b.level
             // Shared glitch guard (v0.4.11): one counter reset must
@@ -3517,34 +4116,39 @@ object Logic {
                 }
             } else null
             val pctDelta = max(0f, levelDelta.toFloat())
-            // Drain split uses the SAME fraction as screen-on time
-            // (v0.4.11): a long gap after a screen-on sample caps
-            // on-time at 30m, so only that fraction of its drain is
-            // screen-on; the rest is screen-off/unobserved. Before,
-            // all drain went to screen-on while its time was
-            // capped — screen-off read 0.0% and on %/h exploded.
-            val onFrac = if (a.screenOn)
-                min(dt, 30 * 60 * 1000L).toFloat() / dt else 0f
-            onPctLevel += pctDelta * onFrac
-            offPctLevel += pctDelta * (1f - onFrac)
-            if (mahDelta != null) {
-                onMah += mahDelta * onFrac
-                offMah += mahDelta * (1f - onFrac)
-                val cp = counterPctDelta ?: 0f
-                onCounterPct += cp * onFrac
-                offCounterPct += cp * (1f - onFrac)
-                mahSeen = true
-            } else {
-                // Glitch OR missing counter (v0.4.12): level % is
-                // the fallback for this segment either way. Before,
-                // a missing-counter segment contributed 0% whenever
-                // any other segment had counter data.
-                onDroppedPct += pctDelta * onFrac
-                offDroppedPct += pctDelta * (1f - onFrac)
+            when {
+                !observed -> {
+                    unknownPctLevel += pctDelta
+                    if (mahDelta != null) {
+                        unknownMah += mahDelta
+                        unknownCounterPct += counterPctDelta ?: 0f
+                        mahSeen = true
+                    } else unknownDroppedPct += pctDelta
+                }
+                a.screenOn -> {
+                    onPctLevel += pctDelta
+                    if (mahDelta != null) {
+                        onMah += mahDelta
+                        onCounterPct += counterPctDelta ?: 0f
+                        mahSeen = true
+                    } else onDroppedPct += pctDelta
+                }
+                else -> {
+                    offPctLevel += pctDelta
+                    if (mahDelta != null) {
+                        offMah += mahDelta
+                        offCounterPct += counterPctDelta ?: 0f
+                        mahSeen = true
+                    } else offDroppedPct += pctDelta
+                }
             }
         }
         val duration = max(0L, nowMs - startMs)
         onMs = min(onMs, duration)
+        offMs = min(offMs, max(0L, duration - onMs))
+        // Everything not observed (long gaps, head/tail with
+        // no samples, opposite-state segments) is unknown.
+        val unknownMs = max(0L, duration - onMs - offMs)
         fun pct(
             mah: Float, levelPct: Float, droppedPct: Float,
             counterPct: Float
@@ -3563,6 +4167,9 @@ object Logic {
         }
         val onPct = pct(onMah, onPctLevel, onDroppedPct, onCounterPct)
         val offPct = pct(offMah, offPctLevel, offDroppedPct, offCounterPct)
+        val unknownPct = pct(
+            unknownMah, unknownPctLevel, unknownDroppedPct,
+            unknownCounterPct)
         // mAh must pair with % (v0.4.13): fallback segments
         // already add their level % above, so their
         // level-implied mAh joins the mAh split too — before,
@@ -3580,19 +4187,52 @@ object Logic {
         }
         val onMahTotal = splitMah(onMah, onDroppedPct)
         val offMahTotal = splitMah(offMah, offDroppedPct)
+        val unknownMahTotal = splitMah(unknownMah, unknownDroppedPct)
         return PeriodStats(
             durationMs = duration,
-            screenOnMs = onMs, screenOffMs = duration - onMs,
+            screenOnMs = onMs, screenOffMs = offMs,
             screenOnMah = onMahTotal,
             screenOffMah = offMahTotal,
             screenOnPercent = onPct, screenOffPercent = offPct,
-            totalMah = if (onMahTotal != null && offMahTotal != null)
-                onMahTotal + offMahTotal else null,
-            totalPercent = if (onPct != null && offPct != null) onPct + offPct else null
+            totalMah = if (onMahTotal != null && offMahTotal != null &&
+                unknownMahTotal != null)
+                onMahTotal + offMahTotal + unknownMahTotal else null,
+            totalPercent = if (onPct != null && offPct != null &&
+                unknownPct != null)
+                onPct + offPct + unknownPct else null,
+            unknownMs = unknownMs,
+            unknownMah = unknownMahTotal,
+            unknownPercent = unknownPct
         )
     }
 
-    data class SleepSplit(val deepSleepMs: Long, val awakeMs: Long)
+    /**
+     * Current-period stats, single source (v0.4.35): history in
+     * the period plus the live sample as the closing point.
+     * Home's Current session card and Drain card's screen-on
+     * row both read this, so they can never disagree again
+     * (screenshot: Screen on 34m beside Screen-on since
+     * unplug 4m — the Drain row used drainStats, which skips
+     * segments over 2h and never saw the live sample).
+     */
+    fun currentPeriodStats(
+        history: List<Sample>, current: Sample,
+        periodStartMs: Long, capacityMah: Int
+    ): PeriodStats {
+        val nowMs = current.t
+        val samples = history.filter { it.t in periodStartMs..nowMs } +
+            current
+        return periodStats(
+            samples, periodStartMs, nowMs, current.periodSide, capacityMah
+        )
+    }
+
+    data class SleepSplit(
+        val deepSleepMs: Long, val awakeMs: Long,
+        // >0: part of the period was not observed, awakeMs is
+        // -1 (unknown) instead of a guessed share (v0.4.36).
+        val unknownMs: Long = 0L
+    )
 
     /**
      * Deep sleep vs screen-off awake from clock deltas:
@@ -3602,13 +4242,18 @@ object Logic {
      */
     fun sleepSplit(
         periodMs: Long, screenOnMs: Long,
-        elapsedDeltaMs: Long, uptimeDeltaMs: Long
+        elapsedDeltaMs: Long, uptimeDeltaMs: Long,
+        unknownMs: Long = 0L
     ): SleepSplit? {
         if (periodMs < 0 || elapsedDeltaMs < 0 || uptimeDeltaMs < 0) return null
         if (uptimeDeltaMs > elapsedDeltaMs + 5000) return null
         val screenOff = max(0L, periodMs - screenOnMs)
+        // Deep sleep itself is clock-measured (elapsed-uptime)
+        // even across a sample gap; awake screen-off is not,
+        // because unknown time may have been screen-on.
         val deep = (elapsedDeltaMs - uptimeDeltaMs).coerceIn(0L, screenOff)
-        return SleepSplit(deep, screenOff - deep)
+        return if (unknownMs > 0L) SleepSplit(deep, -1L, unknownMs)
+        else SleepSplit(deep, screenOff - deep)
     }
 
     /** Short duration for notification lines: 4s, 9m, 1h 5m, 2d 3h. */
@@ -3664,7 +4309,11 @@ object Logic {
         activeEstimated: Boolean = false,
         showDrain: Boolean = true,
         showScreen: Boolean = true,
-        showSleep: Boolean = true
+        showSleep: Boolean = true,
+        // v0.4.37 honest window label from PeriodResolution:
+        // "since unplug" only for a known unplug, else "recorded".
+        periodLabel: String? = null,
+        stateLabel: String? = null
     ): NotifContent {
         val approx = if (voltageApprox) "~" else ""
         val nowPart = when {
@@ -3677,7 +4326,7 @@ object Logic {
         // v0.4.3: no precise-estimate percent in the notification (it
         // confused vs the phone level); collapsed shows plain level,
         // time left, and the Used/Charged period split instead.
-        val state = if (charging) "Charging" else "Discharging"
+        val state = stateLabel ?: if (charging) "Charging" else "Discharging"
         val periodText = if (charging) {
             val gained = period.totalPercent?.let { "+%.1f%%".format(it) }
             if (gained != null) "Charged $gained in ${formatDurationShort(period.durationMs)}"
@@ -3705,7 +4354,7 @@ object Logic {
             val speed = if (period.durationMs >= 60000 && period.totalPercent != null)
                 "${"%.1f".format(period.totalPercent * 3600000f / period.durationMs)}%/h • "
                 else ""
-            lines.add("Charged: $speed$gained$mah in ${formatDurationShort(period.durationMs)} since plug-in")
+            lines.add("Charged: $speed$gained$mah in ${formatDurationShort(period.durationMs)} ${periodLabel ?: "since plug-in"}")
         } else {
             fun drain(v: Float?) = v?.let { "%.1f%%/h".format(it) } ?: "Measuring"
             val activeText = drain(activePerHour) +
@@ -3719,11 +4368,22 @@ object Logic {
             // Name the window (v0.4.30): system Battery screen
             // totals are today's, this period is since unplug —
             // without the label the two never look matched.
-            lines.add("Used: $used$mah in ${formatDurationShort(period.durationMs)} since unplug")
+            lines.add("Used: $used$mah in ${formatDurationShort(period.durationMs)} ${periodLabel ?: "since unplug"}")
         }
         if (showScreen) {
             lines.add(split("Screen on", period.screenOnMs, period.screenOnPercent, period.screenOnMah))
             lines.add(split("Screen off", period.screenOffMs, period.screenOffPercent, period.screenOffMah))
+            if (period.unknownMs >= 60000L) {
+                // No %/h here: the screen state during the gap
+                // is unknown, a rate would be invented.
+                val pct = period.unknownPercent?.let {
+                    "%.1f%%".format(it) } ?: "—%"
+                val mah = period.unknownMah?.let {
+                    " (${"%.0f".format(it)} mAh)" } ?: ""
+                lines.add(
+                    "Not observed: ${formatDurationShort(period.unknownMs)}" +
+                        " • $pct$mah (est.)")
+            }
         }
         if (!charging && showSleep) {
             if (sleep != null) {
@@ -3733,8 +4393,13 @@ object Logic {
                 val offMs = period.screenOffMs
                 fun share(ms: Long) = if (offMs >= 5 * 60000L)
                     " • ${"%.1f%%".format(ms * 100f / offMs)}" else ""
-                lines.add("Deep sleep: ${formatDurationShort(sleep.deepSleepMs)}${share(sleep.deepSleepMs)}")
-                lines.add("Awake (screen off): ${formatDurationShort(sleep.awakeMs)}${share(sleep.awakeMs)}")
+                if (sleep.unknownMs > 0L) {
+                    lines.add("Deep sleep: ${formatDurationShort(sleep.deepSleepMs)} (measured)")
+                    lines.add("Awake (screen off): unknown (not observed)")
+                } else {
+                    lines.add("Deep sleep: ${formatDurationShort(sleep.deepSleepMs)}${share(sleep.deepSleepMs)}")
+                    lines.add("Awake (screen off): ${formatDurationShort(sleep.awakeMs)}${share(sleep.awakeMs)}")
+                }
             } else {
                 lines.add("Deep sleep: Measuring")
             }
@@ -3879,7 +4544,7 @@ object Logic {
 
     fun onAccentFor(accentArgb: Int): Int {
         val white = 0xFFFFFFFF.toInt()
-        val dark = 0xFF211631.toInt()
+        val dark = 0xFF1B1B1B.toInt()
         return if (contrastRatio(white, accentArgb) >= contrastRatio(dark, accentArgb)) white else dark
     }
 
@@ -4634,4 +5299,214 @@ object Logic {
                 t.toLong(16).toInt().takeIf { validCustomAccent(it) }
             } catch (_: Exception) { null }
         }.distinct().take(8)
+
+    // ---- v0.4.36 app usage from events (no double count) ----
+
+    data class UsageEvent(
+        val pkg: String, val t: Long, val type: Int,
+        val className: String = ""
+    )
+
+    data class UsageTotals(
+        val perAppMs: Map<String, Long>,
+        val launches: Map<String, Int>,
+        /** Union of all foreground intervals: overlaps counted once. */
+        val totalMs: Long
+    )
+
+    /**
+     * Screen time from UsageEvents (v0.4.36). The old code summed
+     * totalTimeInForeground over every INTERVAL_DAILY bucket
+     * queryUsageStats returned; buckets are not clipped to the
+     * query window and several buckets per package overlap, so
+     * "Screen time today" read 14h15m beside the system's
+     * 3h26m screen-on (2026-12-30 screenshot). Here foreground
+     * intervals are built from ACTIVITY_RESUMED(1) /
+     * ACTIVITY_PAUSED(2) / ACTIVITY_STOPPED(23), clipped to
+     * [beginMs, endMs], merged per package (multi-activity
+     * overlap counted once per app) and unioned across packages
+     * for the total (split-screen/PiP overlap counted once).
+     * SCREEN_NON_INTERACTIVE(16) closes every open interval;
+     * SCREEN_INTERACTIVE(15) alone opens none. An interval left
+     * open at endMs closes there. Launches count a resume that
+     * starts a new foreground interval for that package.
+     */
+    fun usageTotalsFromEvents(
+        events: List<UsageEvent>, beginMs: Long, endMs: Long,
+        excludePkg: String = ""
+    ): UsageTotals {
+        if (endMs <= beginMs) return UsageTotals(emptyMap(), emptyMap(), 0L)
+        val sorted = events.filter { it.t in (beginMs - 12 * 3600_000L)..endMs }
+            .sortedBy { it.t }
+        val open = mutableMapOf<String, Pair<String, Long>>()
+        val intervals = mutableListOf<Triple<String, Long, Long>>()
+        val launches = mutableMapOf<String, Int>()
+        fun close(key: String, at: Long) {
+            val (pkg, start) = open.remove(key) ?: return
+            val a = max(start, beginMs)
+            val b = min(at, endMs)
+            if (b > a) intervals.add(Triple(pkg, a, b))
+        }
+        for (e in sorted) {
+            when (e.type) {
+                1 -> {
+                    val key = e.pkg + "|" + e.className
+                    if (e.pkg.isNotEmpty() && e.pkg != excludePkg &&
+                        key !in open
+                    ) {
+                        val firstForPkg = open.values.none { it.first == e.pkg }
+                        open[key] = e.pkg to e.t
+                        if (firstForPkg && e.t >= beginMs)
+                            launches[e.pkg] = (launches[e.pkg] ?: 0) + 1
+                    }
+                }
+                2, 23 -> close(e.pkg + "|" + e.className, e.t)
+                16 -> open.keys.toList().forEach { close(it, e.t) }
+            }
+        }
+        open.keys.toList().forEach { close(it, endMs) }
+        // Merge per package, then union across packages.
+        val perApp = mutableMapOf<String, Long>()
+        val all = mutableListOf<Pair<Long, Long>>()
+        for ((pkg, list) in intervals.groupBy { it.first }) {
+            val merged = mergeIntervals(list.map { it.second to it.third })
+            perApp[pkg] = merged.sumOf { it.second - it.first }
+            all.addAll(merged)
+        }
+        val total = mergeIntervals(all).sumOf { it.second - it.first }
+        return UsageTotals(
+            perApp.filterValues { it > 0 }, launches,
+            min(total, endMs - beginMs)
+        )
+    }
+
+    /** Merge overlapping/touching [start,end] intervals. */
+    fun mergeIntervals(
+        intervals: List<Pair<Long, Long>>
+    ): List<Pair<Long, Long>> {
+        val sorted = intervals.filter { it.second > it.first }
+            .sortedBy { it.first }
+        val out = mutableListOf<Pair<Long, Long>>()
+        for (iv in sorted) {
+            val last = out.lastOrNull()
+            if (last != null && iv.first <= last.second) {
+                if (iv.second > last.second)
+                    out[out.size - 1] = last.first to iv.second
+            } else out.add(iv)
+        }
+        return out
+    }
+
+    // ---- v0.4.36 accent-derived surfaces ----
+
+    data class SurfaceSet(
+        val bg: Int, val card: Int, val cardAlt: Int,
+        val text: Int, val muted: Int,
+        val sheet: Int, val dock: Int
+    )
+
+    /**
+     * Every surface derived from the chosen accent + theme
+     * (v0.4.36). Before, Light/Dark neutrals were fixed violet
+     * tints, so with a lime accent the App Usage tiles stayed
+     * lavender while header/dock went green (2026-12-30
+     * screenshot). Now bg/cardAlt/sheet/dock are the accent
+     * blended into neutral bases at low strength, text/muted
+     * stay near-neutral for contrast, AMOLED stays true black
+     * surfaces with only a whisper of accent in cardAlt.
+     * Contrast is unit-tested for every preset accent.
+     */
+    fun surfacesFor(accent: Int, mode: String): SurfaceSet =
+        when (mode) {
+            "amoled" -> SurfaceSet(
+                bg = 0xFF000000.toInt(),
+                card = 0xFF0C0C0C.toInt(),
+                cardAlt = blendArgb(0xFF171717.toInt(), accent, 0.10),
+                text = 0xFFEDEDED.toInt(),
+                muted = 0xFFA6A6A6.toInt(),
+                sheet = 0xFF050505.toInt(),
+                dock = 0xFF101010.toInt()
+            )
+            "dark" -> SurfaceSet(
+                bg = blendArgb(0xFF121212.toInt(), accent, 0.10),
+                card = blendArgb(0xFF1E1E1E.toInt(), accent, 0.08),
+                cardAlt = blendArgb(0xFF2A2A2A.toInt(), accent, 0.16),
+                text = 0xFFF2F2F2.toInt(),
+                muted = blendArgb(0xFFBDBDBD.toInt(), accent, 0.10),
+                sheet = blendArgb(0xFF1A1A1A.toInt(), accent, 0.08),
+                dock = blendArgb(0xFF1E1E1E.toInt(), accent, 0.08)
+            )
+            else -> SurfaceSet(
+                bg = blendArgb(0xFFF7F7F7.toInt(), accent, 0.07),
+                card = 0xFFFFFFFF.toInt(),
+                cardAlt = blendArgb(0xFFEEEEEE.toInt(), accent, 0.14),
+                text = 0xFF1B1B1B.toInt(),
+                muted = blendArgb(0xFF5A5A5A.toInt(), accent, 0.12),
+                sheet = blendArgb(0xFFFAFAFA.toInt(), accent, 0.06),
+                dock = 0xFFFFFFFF.toInt()
+            )
+        }
+
+    // ---- v0.4.36 diagnostics log (MiraHz shape) ----
+
+    data class LogEntry(
+        val idx: Int, val time: String, val level: String,
+        val tag: String, val msg: String, val raw: String
+    )
+
+    /** Parse "yyyy-MM-dd HH:mm:ss I Tag msg" lines; anything
+     *  else stays a plain Info/Log entry, never a crash. */
+    fun parseLog(raw: String): List<LogEntry> {
+        val out = mutableListOf<LogEntry>()
+        var idx = 0
+        for (line in raw.lineSequence()) {
+            if (line.isBlank()) continue
+            val p = line.split(" ", limit = 5)
+            if (p.size == 5 && p[0].length == 10 && p[0][4] == '-' &&
+                p[2] in setOf("I", "W", "E")
+            ) out.add(LogEntry(idx, p[0] + " " + p[1], p[2], p[3], p[4], line))
+            else out.add(LogEntry(idx, "", "I", "Log", line, line))
+            idx++
+        }
+        return out
+    }
+
+    /** Filter by level set + search text (trim only when matching). */
+    fun filterLog(
+        entries: List<LogEntry>, levels: Set<String>, query: String
+    ): List<LogEntry> {
+        val q = query.trim()
+        return entries.filter { e ->
+            e.level in levels &&
+                (q.isEmpty() || e.raw.contains(q, ignoreCase = true))
+        }
+    }
+
+    data class LogGroup(val first: LogEntry, val times: List<String>)
+
+    /** Group consecutive repeats, newest group first (MiraHz). */
+    fun groupLogNewestFirst(entries: List<LogEntry>): List<LogGroup> {
+        val groups = mutableListOf<Pair<LogEntry, MutableList<String>>>()
+        for (e in entries) {
+            val last = groups.lastOrNull()
+            if (last != null && last.first.level == e.level &&
+                last.first.tag == e.tag && last.first.msg == e.msg
+            ) last.second.add(e.time)
+            else groups.add(e to mutableListOf(e.time))
+        }
+        return groups.map { LogGroup(it.first, it.second) }.reversed()
+    }
+
+    /** Trim log bytes to newest [keepBytes], cut at a line
+     *  boundary; a corrupt giant first line keeps the raw tail
+     *  so the newest entry always survives (MiraHz EventLog). */
+    fun trimLogBytes(bytes: ByteArray, keepBytes: Int): ByteArray {
+        if (bytes.size <= keepBytes) return bytes
+        val tail = bytes.copyOfRange(bytes.size - keepBytes, bytes.size)
+        var cut = 0
+        val search = min(tail.size, 8192)
+        while (cut < search && tail[cut] != '\n'.code.toByte()) cut++
+        return if (cut < search) tail.copyOfRange(cut + 1, tail.size)
+        else tail
+    }
 }

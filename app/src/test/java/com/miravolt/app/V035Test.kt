@@ -343,8 +343,8 @@ class V035Test {
             Logic.Sample(t0, 80, false, 34f, false, 7000),
             Logic.Sample(t0 + hour, 78, false, 34f, false, 100)
         )
-        val idle = Logic.idleDrainEstimate24h(off, t0 + hour, 7500)
-        assertEquals(2f, idle!!, 0.01f)
+        // v0.4.36: one 1h gap is not observed, no idle rate.
+        assertNull(Logic.idleDrainEstimate24h(off, t0 + hour, 7500))
         // drainStats segments cap at 30m: two glitch segments, same drop.
         val on = listOf(
             Logic.Sample(t0, 80, false, 34f, true, 7000),

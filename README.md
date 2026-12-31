@@ -6,11 +6,11 @@ module, no AndroidX, **no internet permission**, no account, no ads.
 
 **No internet connection needed** — MiraVolt works fully offline.
 
-**Download:** [MiraVolt 0.4.34 release](https://github.com/DRAVI0N/MiraVolt/releases/tag/v0.4.34)
+**Download:** [MiraVolt 0.4.38 release](https://github.com/DRAVI0N/MiraVolt/releases/tag/v0.4.38)
 (APK + Kotlin source ZIP + APKTool M smali source ZIP)
 
 - Package `com.miravolt.app`
-- Version **0.4.34** (versionCode 46), minSdk 26, targetSdk 35
+- Version **0.4.38** (versionCode 50), minSdk 26, targetSdk 35
 - Optional read-only Shizuku extras (`dev.rikka.shizuku:api/provider:13.1.5`);
   the app works fully without Shizuku
 
@@ -41,7 +41,7 @@ clean numbers.
 
 Canonical: Gradle 8.9 + AGP 8.7.3 + Kotlin 2.0.21
 (`:app:assembleRelease`, `:app:testDebugUnitTest`). Needs Android SDK
-platform 35. 171 unit tests pass in v0.4.9.
+platform 35. 351 unit tests pass in v0.4.38.
 
 `build.sh` is an equivalent manual pipeline (aapt2 + kotlinc + d8 +
 apksigner) used on the build VM. It expects JDK 17, kotlinc, SDK

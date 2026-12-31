@@ -3,6 +3,10 @@ package com.miravolt.app
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.AlarmManager
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -159,11 +163,13 @@ object Notify {
     }
 
     fun post(ctx: Context, id: Int, title: String, text: String) {
-        // Service OFF wins over in-flight work: an alert task that
-        // started before OFF was tapped must not post after
-        // stopService cancelled everything. Checked here (covers
+        // Service OFF / boot-blocked wins over in-flight work: an
+        // alert task queued before OFF was tapped (or before
+        // BOOT_COMPLETED set the boot-blocked flag) must not post
+        // after everything was cancelled. Checked here (covers
         // every alert caller) and again just before notify().
-        if (!Store.monitoring(ctx)) return
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))) return
         ensureChannels(ctx)
         // Quiet hours or silent/low volume -> quiet channel, no sound.
         val hour = java.util.Calendar.getInstance()
@@ -180,13 +186,15 @@ object Notify {
             .setContentIntent(openAppIntent(ctx))
             .setAutoCancel(true)
             .build()
-        if (!Store.monitoring(ctx)) return
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))) return
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
             as NotificationManager
         nm.notify(id, n)
-        // OFF tapped in the tiny window above: cancel what we just
-        // posted (stopService's cancelAll may already have run).
-        if (!Store.monitoring(ctx)) nm.cancel(id)
+        // OFF/blocked in the tiny window above: cancel what we
+        // just posted (the cancel may already have run).
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))) nm.cancel(id)
     }
 
     fun monitorNotification(
@@ -201,6 +209,19 @@ object Notify {
             .setShowWhen(true)
             .setWhen(System.currentTimeMillis())
             .setOnlyAlertOnce(true)
+            .setAutoCancel(false)
+            // Accent colour + dismiss re-post (v0.4.36): the
+            // monitor notification must never silently vanish
+            // while Service is ON; swiping it away re-posts it.
+            .setColor(Theme.palette(ctx).accent)
+            .setDeleteIntent(
+                PendingIntent.getBroadcast(
+                    ctx, 42,
+                    Intent(ctx, NotifDismissReceiver::class.java),
+                    PendingIntent.FLAG_UPDATE_CURRENT or
+                        PendingIntent.FLAG_IMMUTABLE
+                )
+            )
             .setVisibility(
                 if (Store.notifLockscreen(ctx)) Notification.VISIBILITY_PUBLIC
                 else Notification.VISIBILITY_PRIVATE
@@ -240,51 +261,92 @@ object Notify {
         // content, built by the pure Logic.richNotification.
         val history = Store.loadHistory(ctx)
         val prefs = Store.prefs(ctx)
-        val periodStart = periodStartMs(ctx, snap, history, now)
+        // Period identity is the plug state, not the charging
+        // status (v0.4.37): status flicker and plugged-not-
+        // charging must not flip/reset the period.
+        val periodSide = snap.plugged != 0
+        val resolution = periodResolution(ctx, snap, history, now)
+        val periodStart = resolution.startMs
+        DiagLog.logThrottled(ctx, "I", "Period",
+            "Start ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                java.util.Locale.US).format(java.util.Date(periodStart))} " +
+                "source=${resolution.sourceLabel(periodSide)} " +
+                "label=${resolution.windowLabel(periodSide)} " +
+                "stored=${prefs.getLong("period_start_t", 0)} " +
+                "history=${history.size}",
+            "period-$periodStart-${resolution.source}", 3600_000L)
         val samples = mutableListOf<Logic.Sample>()
-        if (prefs.getLong("period_start_t", 0) == periodStart) {
+        if (prefs.getLong("period_start_t", 0) == periodStart &&
+            history.none { it.t == periodStart }) {
             samples.add(Logic.Sample(
                 periodStart, prefs.getInt("period_start_level", snap.level),
                 snap.charging, snap.tempC,
                 prefs.getBoolean("period_start_screen", snap.screenOn),
-                prefs.getInt("period_start_counter", -1).takeIf { it > 0 }
+                prefs.getInt("period_start_counter", -1).takeIf { it > 0 },
+                plugged = snap.plugged
             ))
         }
         samples.addAll(history.filter { it.t in periodStart..now })
         samples.add(Logic.Sample(now, snap.level, snap.charging, snap.tempC,
             snap.screenOn, snap.chargeCounterMah, snap.watts,
-            snap.voltageMv, snap.voltageApprox))
-        val period = Logic.periodStats(samples, periodStart, now, snap.charging, capacity)
-        val drain = if (snap.charging) null else Logic.drainStats(samples, capacity)
+            snap.voltageMv, snap.voltageApprox,
+            plugged = snap.plugged,
+            elapsedMs = SystemClock.elapsedRealtime(),
+            uptimeMs = SystemClock.uptimeMillis()))
+        val period = Logic.periodStats(samples, periodStart, now, periodSide, capacity)
+        val drain = if (periodSide) null else Logic.drainStats(samples, capacity)
         // Period-split fallbacks (v0.4.30): Active sat on
         // "Measuring" while the screen split already had
         // 30m/2.9% — estimate from the split, labelled est.
-        val activeEstimate = if (!snap.charging && drain?.activePerHour == null)
+        val activeEstimate = if (!periodSide && drain?.activePerHour == null)
             Logic.periodDrainFallback(period, screenOn = true) else null
-        val idlePeriodEstimate = if (!snap.charging && drain?.idlePerHour == null)
+        val idlePeriodEstimate = if (!periodSide && drain?.idlePerHour == null)
             Logic.periodDrainFallback(period, screenOn = false) else null
         // No screen-off data this period: estimate idle from the last 24h
         // of history instead of sitting on "Measuring" (v0.3.5).
-        val idleEstimate = if (!snap.charging && drain?.idlePerHour == null &&
+        val idleEstimate = if (!periodSide && drain?.idlePerHour == null &&
             idlePeriodEstimate == null)
             Logic.idleDrainEstimate24h(
                 history + Logic.Sample(now, snap.level, snap.charging,
                     snap.tempC, snap.screenOn, snap.chargeCounterMah,
-                    snap.watts, snap.voltageMv, snap.voltageApprox),
+                    snap.watts, snap.voltageMv, snap.voltageApprox,
+                    plugged = snap.plugged),
                 now, capacity
             ) else null
-        val sleep = if (snap.charging) null else {
-            val baseElapsed = prefs.getLong("period_start_elapsed", -1)
-            val baseUptime = prefs.getLong("period_start_uptime", -1)
-            if (baseElapsed >= 0 && baseUptime >= 0 &&
-                prefs.getLong("period_start_t", 0) == periodStart)
-                Logic.sleepSplit(period.durationMs, period.screenOnMs,
-                    SystemClock.elapsedRealtime() - baseElapsed,
-                    SystemClock.uptimeMillis() - baseUptime)
+        val sleep = if (periodSide) null else {
+            // Clock bases from the stored period start, else from
+            // the first period sample carrying clocks (v0.4.37:
+            // survives restart/install-over). Unknown bases read
+            // Measuring, never a fake Deep sleep 0s. A reboot
+            // resets elapsedRealtime, so a base whose elapsed
+            // delta is far below the period duration is invalid.
+            val elapsedNow = SystemClock.elapsedRealtime()
+            val uptimeNow = SystemClock.uptimeMillis()
+            val storedElapsed = prefs.getLong("period_start_elapsed", -1)
+            val storedUptime = prefs.getLong("period_start_uptime", -1)
+            val clockSample = samples.firstOrNull {
+                it.elapsedMs >= 0 && it.uptimeMs >= 0 && it.t < now }
+            val bases = when {
+                storedElapsed >= 0 && storedUptime >= 0 &&
+                    prefs.getLong("period_start_t", 0) == periodStart &&
+                    elapsedNow - storedElapsed >=
+                        period.durationMs - 5 * 60 * 1000L ->
+                    Triple(storedElapsed, storedUptime, 0L)
+                clockSample != null &&
+                    elapsedNow - clockSample.elapsedMs >=
+                        (now - clockSample.t) - 5 * 60 * 1000L ->
+                    Triple(clockSample.elapsedMs, clockSample.uptimeMs,
+                        clockSample.t - periodStart)
+                else -> null
+            }
+            if (bases != null) Logic.sleepSplit(
+                period.durationMs, period.screenOnMs,
+                elapsedNow - bases.first, uptimeNow - bases.second,
+                period.unknownMs + maxOf(0L, bases.third))
             else null
         }
         val content = Logic.richNotification(
-            charging = snap.charging, level = snap.level, precisePct = precise,
+            charging = periodSide, level = snap.level, precisePct = precise,
             currentMa = snap.currentMa, watts = snap.watts,
             voltageApprox = snap.voltageApprox, tempC = snap.tempC,
             period = period,
@@ -297,7 +359,9 @@ object Notify {
                 activeEstimate != null,
             showDrain = Store.notifShowDrain(ctx),
             showScreen = Store.notifShowScreen(ctx),
-            showSleep = Store.notifShowSleep(ctx)
+            showSleep = Store.notifShowSleep(ctx),
+            periodLabel = resolution.windowLabel(periodSide),
+            stateLabel = snap.stateLabel
         )
         val style = Notification.InboxStyle()
         content.lines.forEach { style.addLine(it) }
@@ -313,62 +377,139 @@ object Notify {
      * the lockscreen copy is never hours old. Records the post
      * time so staleness is measurable. IO thread only.
      */
+    /**
+     * Why the monitor notification cannot show, or null when
+     * it can (v0.4.38, Chowkidar fix): notifications off in
+     * system settings or the monitor channel set to None
+     * makes notify() silently show nothing. EVERY post path
+     * (postMonitor and the service refresh) must check this
+     * before writing last_notif_t, or the fresh time lies.
+     */
+    fun monitorShowBlockReason(ctx: Context): String? {
+        return try {
+            val nm = ctx.getSystemService(
+                Context.NOTIFICATION_SERVICE) as NotificationManager
+            ensureChannels(ctx)
+            val channel = nm.getNotificationChannel(
+                monitorChannelId(ctx))
+            if (!nm.areNotificationsEnabled() ||
+                channel?.importance ==
+                NotificationManager.IMPORTANCE_NONE
+            ) "notifications enabled=" +
+                "${nm.areNotificationsEnabled()} " +
+                "channelImportance=${channel?.importance}"
+            else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun postMonitor(ctx: Context, snap: Snapshot): Boolean {
-        if (!Store.monitoring(ctx)) return false
+        if (!Logic.backgroundLaneAllowed(
+            Store.monitoring(ctx), Store.bootBlocked(ctx))) {
+            // Skip reason in the log (v0.4.38): a stale copy
+            // with no log line used to be undiagnosable.
+            DiagLog.logThrottled(ctx, "W", "Notification",
+                "Update skipped: background lane blocked " +
+                    "(monitoring=${Store.monitoring(ctx)} " +
+                    "bootBlocked=${Store.bootBlocked(ctx)})",
+                "notif-skip-lane", 15 * 60_000L)
+            return false
+        }
+        // Notifications off / channel None: notify() silently
+        // shows nothing and last_notif_t would lie fresh.
+        val blockReason = monitorShowBlockReason(ctx)
+        if (blockReason != null) {
+            DiagLog.logThrottled(ctx, "E", "Notification",
+                "Update cannot show: $blockReason",
+                "notif-blocked-system", 60 * 60_000L)
+            return false
+        }
         return try {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
                 as NotificationManager
             val notification = monitorNotification(ctx, snap)
-            if (!Store.monitoring(ctx)) return false
+            if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))) return false
             if (Store.notifKeepTop(ctx)) nm.cancel(ID_MONITOR)
             nm.notify(ID_MONITOR, notification)
-            if (!Store.monitoring(ctx)) {
+            if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))) {
                 nm.cancel(ID_MONITOR); return false
             }
             Store.prefs(ctx).edit()
                 .putLong("last_notif_t", System.currentTimeMillis()).apply()
+            DiagLog.log(ctx, "I", "Notification",
+                "Updated ${snap.level}% ${snap.stateLabel}")
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "E", "Notification",
+                "Rich update failed ${e.javaClass.simpleName}, basic fallback")
             // Rich build failed: basic level/state still beats
             // a silently stale notification.
             try {
-                if (!Store.monitoring(ctx)) return false
+                if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))) return false
                 val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
                     as NotificationManager
                 nm.notify(ID_MONITOR,
                     monitorNotification(ctx, snap, basicOnly = true))
-                if (!Store.monitoring(ctx)) {
+                if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))) {
                     nm.cancel(ID_MONITOR); return false
                 }
                 Store.prefs(ctx).edit()
                     .putLong("last_notif_t", System.currentTimeMillis()).apply()
                 true
-            } catch (_: Exception) { false }
+            } catch (e2: Exception) {
+                // Both builds failed (v0.4.38): log it and arm
+                // a 2-minute watchdog retry instead of waiting
+                // for the next regular lane with a stale copy.
+                DiagLog.log(ctx, "E", "Notification",
+                    "Basic fallback also failed " +
+                        "${e2.javaClass.simpleName}, retry in 2m")
+                if (Logic.backgroundLaneAllowed(
+                        Store.monitoring(ctx), Store.bootBlocked(ctx))
+                ) Watchdog.schedule(ctx, delayMs = 2 * 60_000L,
+                    force = true)
+                false
+            }
         }
     }
 
     /**
-     * Start of the current charging/discharging period. The stored
-     * start is validated against history (v0.4.11): a charge event
-     * after it (flip missed while the service was dead) makes it
-     * stale and the history-derived start wins, so Used/Charged
-     * never spans a charge the user already did.
+     * Current period resolution (v0.4.37): plug-side identity,
+     * stored start validated/derived against history by
+     * Logic.resolvePeriod, with its source for the honest label
+     * and the diagnostics log. Restart, process kill and
+     * install-over keep prefs + history, so the resolved period
+     * is the same after them; a missed unplug derives from the
+     * plug-to-unplug transition in history instead of resetting
+     * to the wake-up moment.
      */
-    fun periodStartMs(ctx: Context, snap: Snapshot,
-                      history: List<Logic.Sample>, now: Long): Long {
+    fun periodResolution(ctx: Context, snap: Snapshot,
+                         history: List<Logic.Sample>, now: Long
+    ): Logic.PeriodResolution {
         val prefs = Store.prefs(ctx)
+        val side = snap.plugged != 0
+        val storedMatches = prefs.contains("period_charging") &&
+            prefs.getBoolean("period_charging", side) == side
         val stored = when {
-            snap.charging -> prefs.getLong("active_session_start", 0)
-                .takeIf { it in 1..now }
-                ?: prefs.getLong("period_start_t", 0)
-            prefs.contains("period_charging") &&
-                prefs.getBoolean("period_charging", snap.charging) ==
-                    snap.charging ->
-                prefs.getLong("period_start_t", 0)
-            else -> 0L
+            storedMatches -> prefs.getLong("period_start_t", 0)
+            side -> prefs.getLong("active_session_start", 0)
+                .takeIf { it in 1..now } ?: 0L
+            else -> Store.loadSessions(ctx)
+                .maxByOrNull { it.end }?.end
+                ?.takeIf { it in 1..now } ?: 0L
         }
-        return Logic.currentPeriodStart(history, snap.charging, now, stored)
+        val exact = storedMatches && stored > 0 &&
+            prefs.getLong("period_exact_t", 0) == stored
+        return Logic.resolvePeriod(history, side, now, stored, exact)
     }
+
+    fun periodStartMs(ctx: Context, snap: Snapshot,
+                      history: List<Logic.Sample>, now: Long): Long =
+        periodResolution(ctx, snap, history, now).startMs
 
     fun startOfToday(): Long {
         val cal = java.util.Calendar.getInstance()
@@ -384,31 +525,56 @@ object Notify {
 object Engine {
     @Synchronized
     fun process(ctx: Context, snap: Snapshot, now: Long = System.currentTimeMillis()) {
-        // Defence in depth: callers check, but a task queued before
-        // Service OFF must not sample or alert once it runs.
-        if (!Store.monitoring(ctx)) return
+        // Defence in depth: callers check, but a task queued
+        // before Service OFF (or before BOOT_COMPLETED set the
+        // boot-blocked flag) must not sample or alert once it
+        // runs — the persisted job can queue work before the
+        // boot receiver has set the flag.
+        if (!Logic.backgroundLaneAllowed(
+            Store.monitoring(ctx), Store.bootBlocked(ctx))) return
         val p = Store.prefs(ctx)
         trackPeriod(ctx, snap, now)
         val lastProcess = p.getLong("last_process_t", 0)
+        // Sample gap evidence (v0.4.36): a >30m gap means the
+        // engine was dead/deferred; record it for Background
+        // health + log instead of guessing drain over it.
+        if (lastProcess > 0 && now - lastProcess >
+            Logic.OBSERVED_SEGMENT_MAX_MS
+        ) {
+            val entry = "$lastProcess,${now - lastProcess}"
+            val old = p.getString("sample_gaps", "") ?: ""
+            val entries = (if (old.isEmpty()) listOf(entry)
+                else old.split(";") + entry).takeLast(20)
+            p.edit().putString("sample_gaps", entries.joinToString(";"))
+                .apply()
+            DiagLog.log(ctx, "W", "Gap",
+                "No samples for ${Logic.formatDuration(now - lastProcess)} " +
+                    "before this sample (engine was stopped or deferred)")
+        }
         // Guard against double-processing the same event from two receivers.
         if (now - lastProcess < 3000 && lastProcess != 0L) {
             updateWidget(ctx, snap)
             return
         }
         // Re-check just before storing: OFF may have been tapped
-        // while this task was running.
-        if (!Store.monitoring(ctx)) return
+        // (or the boot-blocked flag set) while this task ran.
+        if (!Logic.backgroundLaneAllowed(
+            Store.monitoring(ctx), Store.bootBlocked(ctx))) return
         Store.addSample(
             ctx,
             Logic.Sample(now, snap.level, snap.charging, snap.tempC, snap.screenOn,
                 snap.chargeCounterMah, snap.watts, snap.voltageMv,
-                snap.voltageApprox)
+                snap.voltageApprox, plugged = snap.plugged,
+                elapsedMs = SystemClock.elapsedRealtime(),
+                uptimeMs = SystemClock.uptimeMillis())
         )
         integrateThroughput(ctx, snap, now, lastProcess)
         trackSession(ctx, snap, now)
         // Alerts re-check inside Notify.post as well.
-        if (Store.monitoring(ctx)) checkAlerts(ctx, snap)
+        if (Logic.backgroundLaneAllowed(
+            Store.monitoring(ctx), Store.bootBlocked(ctx))) checkAlerts(ctx, snap)
         p.edit().putLong("last_process_t", now)
+            .putLong("last_sample_t", now)
             .putInt("last_level", snap.level)
             .putBoolean("last_charging", snap.charging)
             .apply()
@@ -424,30 +590,98 @@ object Engine {
     fun processAsync(ctx: Context, snap: Snapshot, after: (() -> Unit)? = null) {
         val app = ctx.applicationContext
         Store.runIo {
-            // Runtime re-check: turning Service OFF after this task was
-            // queued must win — no sample/alert from a stale task. The
-            // ON path writes the pref before enqueueing, so it is safe.
-            if (Store.monitoring(app)) process(app, snap)
+            // Runtime re-check: turning Service OFF (or the boot
+            // receiver setting the boot-blocked flag) after this
+            // task was queued must win — no sample/alert from a
+            // stale task. The ON path writes the pref before
+            // enqueueing, so it is safe.
+            if (Logic.backgroundLaneAllowed(
+                    Store.monitoring(app), Store.bootBlocked(app))
+            ) process(app, snap)
             after?.invoke()
         }
     }
 
-    /** Remember when the current charge/discharge period began, with clock
-     *  baselines so deep sleep (elapsed vs uptime) is measured, not guessed. */
-    private fun trackPeriod(ctx: Context, snap: Snapshot, now: Long) {
+    /**
+     * Remember when the current charge/discharge period began,
+     * with clock baselines so deep sleep is measured, not guessed.
+     *
+     * v0.4.37: period identity is the plug state, and a flip
+     * never blind-resets the start to now. The old code did
+     * exactly that on any period_charging mismatch, so a missed
+     * unplug while the service was dead (or a status flicker, or
+     * the first wake after install-over) rewrote Used/screen/
+     * sleep to 0s after hours of use. Now: same side = untouched
+     * (restart/kill/install-over safe); a flip observed right
+     * after a recent opposite sample is a genuine event at now;
+     * anything else adopts the history-derived start from
+     * Logic.resolvePeriod and logs its source.
+     */
+    private fun trackPeriod(ctx: Context, snap: Snapshot, now: Long,
+                            forceEventNow: Boolean = false) {
         val p = Store.prefs(ctx)
+        val side = snap.plugged != 0
         val known = p.contains("period_charging")
-        if (!known || p.getBoolean("period_charging", snap.charging) != snap.charging) {
-            p.edit()
-                .putBoolean("period_charging", snap.charging)
-                .putLong("period_start_t", now)
-                .putLong("period_start_elapsed", SystemClock.elapsedRealtime())
-                .putLong("period_start_uptime", SystemClock.uptimeMillis())
-                .putInt("period_start_level", snap.level)
-                .putBoolean("period_start_screen", snap.screenOn)
-                .putInt("period_start_counter", snap.chargeCounterMah ?: -1)
-                .apply()
+        val storedSide = p.getBoolean("period_charging", side)
+        val storedStart = p.getLong("period_start_t", 0)
+        val history = Store.loadHistory(ctx)
+        val last = history.lastOrNull()
+        val genuineFlipNow = forceEventNow || (known &&
+            storedSide != side &&
+            (last == null || (last.periodSide == storedSide &&
+                now - last.t <= Logic.OBSERVED_SEGMENT_MAX_MS)))
+        val resolution = if (genuineFlipNow) Logic.PeriodResolution(
+            now, Logic.PeriodSource.EVENT, true
+        ) else Logic.resolvePeriod(
+            history, side, now,
+            if (known && storedSide == side) storedStart else 0L,
+            storedExactEvent = known && storedSide == side &&
+                storedStart > 0 &&
+                p.getLong("period_exact_t", 0) == storedStart
+        )
+        // Same side and the stored start already matches the
+        // resolved period: untouched (restart/install-over).
+        // A mismatch is a repaired reset: adopt it once below.
+        if (!forceEventNow && known && storedSide == side &&
+            storedStart in 1..now &&
+            resolution.startMs == storedStart) return
+        val start = resolution.startMs
+        val startSample = history.firstOrNull {
+            it.t >= start && it.periodSide == side }
+        val e = p.edit()
+            .putBoolean("period_charging", side)
+            .putLong("period_start_t", start)
+            .putString("period_source", resolution.source.name)
+            .putInt("period_start_level",
+                startSample?.level ?: snap.level)
+            .putBoolean("period_start_screen",
+                startSample?.screenOn ?: snap.screenOn)
+            .putInt("period_start_counter",
+                startSample?.chargeMah ?: snap.chargeCounterMah ?: -1)
+        when {
+            start >= now - 1000L -> e
+                .putLong("period_start_elapsed",
+                    SystemClock.elapsedRealtime())
+                .putLong("period_start_uptime",
+                    SystemClock.uptimeMillis())
+            startSample != null && startSample.elapsedMs >= 0 &&
+                startSample.uptimeMs >= 0 -> e
+                .putLong("period_start_elapsed", startSample.elapsedMs)
+                .putLong("period_start_uptime", startSample.uptimeMs)
+            else -> e.putLong("period_start_elapsed", -1)
+                .putLong("period_start_uptime", -1)
         }
+        if (genuineFlipNow) e.putLong("period_exact_t", start)
+        else if (p.getLong("period_exact_t", 0) != start)
+            e.remove("period_exact_t")
+        e.apply()
+        DiagLog.log(ctx, "I", "Period",
+            "Adopted start ${java.text.SimpleDateFormat(
+                "yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date(start))} " +
+                "source=${resolution.sourceLabel(side)} " +
+                "charging=$side previousStored=$storedStart " +
+                "previousSide=${if (known) storedSide else "unknown"}")
     }
 
     private fun integrateThroughput(ctx: Context, snap: Snapshot, now: Long, lastProcess: Long) {
@@ -511,7 +745,8 @@ object Engine {
         }
     }
 
-    fun finishSession(ctx: Context, snap: Snapshot, now: Long) {
+    fun finishSession(ctx: Context, snap: Snapshot, now: Long,
+                      exactEvent: Boolean = false) {
         val p = Store.prefs(ctx)
         val start = p.getLong("active_session_start", 0)
         if (start == 0L) return
@@ -539,6 +774,23 @@ object Engine {
             chargerId = p.getString("active_session_charger", "") ?: "",
             plugged = p.getInt("active_session_plugged", 0)
         )
+        // Exact unplug event (v0.4.37): only when the plug
+        // receiver saw the flip. A missed unplug found later by
+        // trackSession must not mark the wake-up moment exact;
+        // trackPeriod already adopted the derived start.
+        if (exactEvent) p.edit().putBoolean("period_charging", false)
+            .putLong("period_start_t", now)
+            .putLong("period_exact_t", now)
+            .putString("period_source", "EVENT")
+            .putLong("period_start_elapsed",
+                SystemClock.elapsedRealtime())
+            .putLong("period_start_uptime", SystemClock.uptimeMillis())
+            .putInt("period_start_level", snap.level)
+            .putBoolean("period_start_screen", snap.screenOn)
+            .putInt("period_start_counter", snap.chargeCounterMah ?: -1)
+            .apply()
+        if (exactEvent) DiagLog.log(ctx, "I", "Period",
+            "Unplug event at ${snap.level}%, period start recorded")
         p.edit().remove("active_session_start").remove("active_session_sl")
             .remove("active_session_pw").remove("active_session_pt")
             .remove("active_session_mah").remove("active_session_charger")
@@ -582,8 +834,9 @@ object Engine {
         // Service OFF: reset only clears the saved period/session
         // state. No sample, alert or session tracking while OFF; the
         // fresh period starts when the service is turned back ON.
-        if (!Store.monitoring(ctx)) return
-        trackPeriod(ctx, snap, now)
+        if (!Logic.backgroundLaneAllowed(
+            Store.monitoring(ctx), Store.bootBlocked(ctx))) return
+        trackPeriod(ctx, snap, now, forceEventNow = true)
         if (snap.plugged != 0 && snap.charging) trackSession(ctx, snap, now)
         process(ctx, snap, now)
     }
@@ -789,6 +1042,18 @@ object Engine {
     fun updateWidget(ctx: Context, snap: Snapshot) {
         try {
             val mgr = AppWidgetManager.getInstance(ctx)
+            // Widget follows accent+theme (v0.4.36), not the
+            // fixed violet gradient it shipped with.
+            val pal = Theme.palette(ctx)
+            // Dark rounded widget surface stays (shape in XML);
+            // level takes the accent, labels stay readable.
+            fun styleWidget(views: RemoteViews) {
+                views.setTextColor(R.id.widget_level,
+                    Logic.accentTextOn(pal.accent, 0xFF1E1E1E.toInt(),
+                        0xFFFFFFFF.toInt()))
+                views.setTextColor(R.id.widget_state, 0xFFD8D8D8.toInt())
+                views.setTextColor(R.id.widget_temp, 0xFFBDBDBD.toInt())
+            }
             val power = if (snap.watts > 0)
                 "${"%.1f".format(snap.watts)} W" else "— W"
             val temp = "${"%.1f".format(snap.tempC)}°C • ${Logic.heatStatus(snap.tempC).label}"
@@ -797,6 +1062,7 @@ object Engine {
             )
             for (id in compactIds) {
                 val views = RemoteViews(ctx.packageName, R.layout.widget_battery)
+                styleWidget(views)
                 views.setTextViewText(R.id.widget_level, "${snap.level}%")
                 views.setTextViewText(R.id.widget_state, snap.stateLabel)
                 views.setTextViewText(R.id.widget_temp, temp)
@@ -808,6 +1074,7 @@ object Engine {
             )
             for (id in wideIds) {
                 val views = RemoteViews(ctx.packageName, R.layout.widget_battery_wide)
+                styleWidget(views)
                 views.setTextViewText(R.id.widget_level, "${snap.level}%")
                 views.setTextViewText(R.id.widget_state, snap.stateLabel)
                 views.setTextViewText(R.id.widget_power, power)
@@ -827,6 +1094,7 @@ object Engine {
                 } ?: "Health learning"
                 for (id in healthIds) {
                     val views = RemoteViews(ctx.packageName, R.layout.widget_health)
+                    styleWidget(views)
                     views.setTextViewText(R.id.widget_level, healthText)
                     views.setTextViewText(R.id.widget_state,
                         "${snap.level}% • ${snap.stateLabel}")
@@ -841,20 +1109,74 @@ object Engine {
     }
 
     fun ensureService(ctx: Context) {
-        if (!Store.monitoring(ctx)) return
+        // Boot-blocked (start-after-boot OFF, app not opened and
+        // no plug event since boot): never arm lanes or start
+        // the service. App-open/plug/toggle clear the flag
+        // before calling this.
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))
+        ) return
+        // Both background lanes, idempotent (v0.4.35): calling
+        // this on every app open / power event must not push
+        // the next wake-up further out.
+        DiagLog.installCrashHandler(ctx)
         Watchdog.schedule(ctx)
+        BackgroundJob.schedule(ctx)
+        BackgroundJob.scheduleSoon(ctx)
+        recoverStaleNotification(ctx)
         try {
             val i = Intent(ctx, MonitorService::class.java)
             if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i)
             else ctx.startService(i)
-        } catch (_: Exception) {
-            // Background start restrictions (some OEM ROMs): the app-open and
-            // power-event paths will retry; never crash for this.
+            DiagLog.logThrottled(ctx, "I", "Service",
+                "Start requested", "svc-start", 60_000L)
+        } catch (e: Exception) {
+            // Background FGS start blocked (Android 12+/ColorOS):
+            // the notification is still posted directly by the
+            // watchdog/job/power lanes, and the exact-alarm lane
+            // is exempt from this restriction. Never crash.
+            DiagLog.log(ctx, "W", "Service",
+                "Start blocked ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    /**
+     * Stale recovery (v0.4.38): if the notification copy is
+     * at/past the 15-minute bound (or never posted), post it
+     * directly on the IO thread. ensureService runs on app
+     * open/resume and at the end of every background lane, so
+     * a blocked FGS restart can no longer leave the stale
+     * copy up until the next lane happens to fire. Fresh
+     * copies cost one prefs read.
+     */
+    fun recoverStaleNotification(ctx: Context) {
+        val last = Store.prefs(ctx).getLong("last_notif_t", 0L)
+        if (!Logic.staleRecoveryDue(
+                last, System.currentTimeMillis())) return
+        val app = ctx.applicationContext
+        Store.runIo {
+            if (!Logic.backgroundLaneAllowed(
+                    Store.monitoring(app), Store.bootBlocked(app))
+            ) return@runIo
+            val lastNow = Store.prefs(app).getLong("last_notif_t", 0L)
+            if (!Logic.staleRecoveryDue(
+                    lastNow, System.currentTimeMillis())) return@runIo
+            DiagLog.logThrottled(app, "W", "Notification",
+                "Stale copy recovered directly (age " +
+                    if (lastNow <= 0L) "never posted"
+                    else Logic.formatDuration(
+                        System.currentTimeMillis() - lastNow) + ")",
+                "stale-recovery", 15 * 60_000L)
+            Notify.postMonitor(app, Battery.snapshot(app))
         }
     }
 
     fun stopService(ctx: Context) {
+        DiagLog.log(ctx, "I", "Service", "Stopped by user (Service OFF)")
+        Store.clearBootBlocked(ctx)
+        // Service OFF cancels both background lanes (v0.4.35).
         Watchdog.cancel(ctx)
+        BackgroundJob.cancel(ctx)
         try {
             ctx.stopService(Intent(ctx, MonitorService::class.java))
         } catch (_: Exception) {
@@ -862,6 +1184,30 @@ object Engine {
         // Service OFF also clears already-posted alert notifications,
         // not just the ongoing monitor one.
         Notify.cancelAll(ctx)
+    }
+
+    /**
+     * Boot-blocked stop (v0.4.35): the persisted job can fire
+     * before BOOT_COMPLETED sets the flag and start the
+     * service; when the boot receiver then blocks the lanes,
+     * stop that already-running service and cancel the
+     * monitor notification. Deliberately lighter than
+     * stopService: the periodic job is kept (and the watchdog
+     * chain state untouched), so measuring resumes by itself
+     * once the flag clears on app open / plug / Service
+     * toggle.
+     */
+    fun stopForBootBlock(ctx: Context) {
+        try {
+            ctx.stopService(Intent(ctx, MonitorService::class.java))
+        } catch (_: Exception) {
+        }
+        try {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager
+            nm.cancel(Notify.ID_MONITOR)
+        } catch (_: Exception) {
+        }
     }
 }
 
@@ -881,11 +1227,65 @@ class MonitorService : Service() {
     @Volatile private var lastTempC = -100f
     private fun refreshMs() = Store.notifRefreshSec(this) * 1000L
     @Volatile private var lastSampleAt = 0L
+    @Volatile private var lastHeartbeatAt = 0L
     private val ticker = object : Runnable {
         override fun run() {
+            // Boot-blocked (or OFF) while running — e.g. the
+            // persisted job started us before BOOT_COMPLETED
+            // set the flag: stop instead of sampling/posting,
+            // and do not reschedule. The job/watchdog lanes
+            // stay armed for when the flag clears.
+            if (!Logic.backgroundLaneAllowed(
+                    Store.monitoring(this@MonitorService),
+                    Store.bootBlocked(this@MonitorService))
+            ) {
+                try {
+                    this@MonitorService.stopForeground(
+                        Service.STOP_FOREGROUND_REMOVE)
+                } catch (_: Exception) {
+                }
+                Notify.cancelAll(this@MonitorService)
+                this@MonitorService.stopSelf()
+                return
+            }
             // Building the rich notification loads history: IO thread.
             val snap = Battery.snapshot(this@MonitorService)
             val now = System.currentTimeMillis()
+            // Heartbeat (v0.4.35): Diagnostics shows how long
+            // ago the service last proved it was alive. At most
+            // one prefs write per minute, however fast the
+            // notification refresh rate is.
+            if (now - lastHeartbeatAt >= 60_000L) {
+                lastHeartbeatAt = now
+                Store.prefs(this@MonitorService).edit()
+                    .putLong("last_service_t", now).apply()
+                // Keep both background lanes armed (idempotent):
+                // if an alarm/job was lost (app update, OEM
+                // cleanup) while the service stayed alive, the
+                // chain re-arms here instead of staying dead.
+                Watchdog.schedule(this@MonitorService)
+                BackgroundJob.schedule(this@MonitorService)
+                // One-off job chain too (v0.4.38): if it died
+                // while the service stayed alive, re-arm here.
+                BackgroundJob.scheduleSoon(this@MonitorService)
+                // Notification must exist while Service is ON
+                // (v0.4.36): dismissed/killed copy re-posts here.
+                try {
+                    val nm = getSystemService(
+                        Context.NOTIFICATION_SERVICE)
+                        as NotificationManager
+                    if (nm.activeNotifications.none {
+                            it.id == Notify.ID_MONITOR
+                        }
+                    ) {
+                        DiagLog.log(this@MonitorService, "W",
+                            "Notification",
+                            "Missing while service running, re-posting")
+                        lastNotifAt = 0L
+                    }
+                } catch (_: Exception) {
+                }
+            }
             if (now - lastSampleAt >= 5 * 60 * 1000L) {
                 // Periodic sample (v0.4.30): history used to grow
                 // only on battery/screen events, so long screen-on
@@ -906,6 +1306,8 @@ class MonitorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagLog.installCrashHandler(this)
+        DiagLog.log(this, "I", "Service", "Service created")
         Notify.ensureChannels(this)
         val snap = Battery.snapshot(this)
         // Instant basic notification for the startForeground deadline;
@@ -924,11 +1326,15 @@ class MonitorService : Service() {
             stopSelf()
             return
         }
-        // Service OFF guard: started just before OFF was tapped (or
-        // by a stale intent) — the startForeground above satisfies
-        // the FGS deadline, now remove its notification and stop
-        // without registering receivers or sampling anything.
-        if (!Store.monitoring(this)) {
+        // Service OFF / boot-blocked guard: started just before
+        // OFF was tapped, by a stale intent, or by the persisted
+        // job before BOOT_COMPLETED set the boot-blocked flag —
+        // the startForeground above satisfies the FGS deadline,
+        // now remove its notification and stop without
+        // registering receivers or sampling anything.
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(this), Store.bootBlocked(this))
+        ) {
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } catch (_: Exception) {
@@ -940,6 +1346,14 @@ class MonitorService : Service() {
         Store.preloadAsync(this)
         val r = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
+                // Boot-blocked while running (job beat the boot
+                // receiver): no sample/post from dynamic events.
+                // Plug/unplug still clears the flag and resumes
+                // via the manifest PowerReceiver.
+                if (!Logic.backgroundLaneAllowed(
+                        Store.monitoring(context),
+                        Store.bootBlocked(context))
+                ) return
                 val s = Battery.snapshot(context, intent.takeIf {
                     it.action == Intent.ACTION_BATTERY_CHANGED
                 })
@@ -950,9 +1364,27 @@ class MonitorService : Service() {
                 // and never behind the refresh throttle.
                 val wake = intent.action == Intent.ACTION_SCREEN_ON ||
                     intent.action == Intent.ACTION_USER_PRESENT
-                // Sampling + rich notification on IO, in queue order.
-                Engine.processAsync(context, s) {
-                    refreshNotification(s, force = wake)
+                if (wake) {
+                    // Screen on / unlock (v0.4.36): refresh the
+                    // notification FIRST (target under 5s), then
+                    // sample. Log carries the measured delta.
+                    val wakeAt = SystemClock.elapsedRealtime()
+                    DiagLog.log(context, "I", "Screen",
+                        if (intent.action == Intent.ACTION_SCREEN_ON)
+                            "Screen on" else "Unlocked (user present)")
+                    val app = context.applicationContext
+                    Store.runIo {
+                        // bypassGate (v0.4.38): at SCREEN_ON the
+                        // snapshot can still read screen-off;
+                        // the gate must not skip the wake post.
+                        refreshNotification(s, force = true,
+                            wakeAt = wakeAt, bypassGate = true)
+                        Engine.process(app, s)
+                    }
+                } else {
+                    Engine.processAsync(context, s) {
+                        refreshNotification(s, force = false)
+                    }
                 }
             }
         }
@@ -967,63 +1399,139 @@ class MonitorService : Service() {
         }
         registerReceiver(r, filter)
         Watchdog.schedule(this)
-        lastNotifAt = System.currentTimeMillis()
-        lastLevel = snap.level; lastCharging = snap.charging
+        BackgroundJob.schedule(this)
+        BackgroundJob.scheduleSoon(this)
+        // Heartbeat start (v0.4.35), then the ticker keeps it
+        // fresh at most once a minute.
+        lastHeartbeatAt = System.currentTimeMillis()
+        Store.prefs(this).edit()
+            .putLong("last_service_t", lastHeartbeatAt).apply()
+        // Honest age: seed from the last real post, not now,
+        // so a stale copy refreshes immediately (v0.4.36).
+        lastNotifAt = Store.prefs(this).getLong("last_notif_t", 0L)
+        lastLevel = snap.level; lastCharging = snap.plugged != 0
         lastScreenOn = snap.screenOn
         lastCurrentMa = snap.currentMa; lastTempC = snap.tempC
         Engine.processAsync(this, snap) {
-            refreshNotification(snap, force = true)
+            // bypassGate (v0.4.38): a (re)start must replace
+            // the basic startForeground copy with the rich
+            // one even screen-off at the same level.
+            refreshNotification(snap, force = true, bypassGate = true)
         }
         handler.postDelayed(ticker, refreshMs())
     }
 
     /** IO thread only: builds the rich notification from history. */
-    private fun refreshNotification(snap: Snapshot, force: Boolean = false) {
-        // Queued before Service OFF? OFF wins: never re-post the
-        // monitor notification after stopService cancelled it.
-        if (!Store.monitoring(this)) return
-        val now = System.currentTimeMillis()
-        val plugFlip = snap.charging != lastCharging
-        // Don't update when screen is off (default on): same-level
-        // ticks while dark are skipped to save battery, but a
-        // plug flip, a level change or 15m of age always posts
-        // (v0.4.30 — the lockscreen copy was 80m old). Screen-on
-        // itself is forced by the receiver, so wake catches up
-        // on the lockscreen immediately.
-        if (!Logic.shouldRefreshNotification(
-                snap.screenOn, Store.notifNoUpdateScreenOff(this),
-                plugFlip, snap.level != lastLevel, now - lastNotifAt)
+    private fun refreshNotification(
+        snap: Snapshot, force: Boolean = false, wakeAt: Long = 0L,
+        bypassGate: Boolean = false
+    ) {
+        // Queued before Service OFF / boot-blocked? That wins:
+        // never re-post the monitor notification after it was
+        // cancelled.
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(this), Store.bootBlocked(this))
         ) {
-            lastScreenOn = false
+            DiagLog.logThrottled(this, "W", "Notification",
+                "Refresh skipped: background lane blocked " +
+                    "(monitoring=${Store.monitoring(this)} " +
+                    "bootBlocked=${Store.bootBlocked(this)})",
+                "notif-skip-lane", 15 * 60_000L)
             return
         }
+        val now = System.currentTimeMillis()
+        val plugFlip = (snap.plugged != 0) != lastCharging
         val significant = snap.level != lastLevel || plugFlip ||
             (snap.screenOn && lastScreenOn == false) ||
             kotlin.math.abs(snap.tempC - lastTempC) >= 1f ||
             (snap.currentMa != null && lastCurrentMa != null &&
                 kotlin.math.abs(snap.currentMa - lastCurrentMa!!) >= 200)
-        if (!force && !significant && now - lastNotifAt < refreshMs()) return
-        if (!force && now - lastNotifAt < minOf(10000L, refreshMs()) &&
-            !plugFlip) return
+        // Don't update when screen is off (default on): same-level
+        // ticks while dark are skipped to save battery, but a
+        // plug flip, a level change or 15m of age always posts
+        // (v0.4.30). Wake/start bypass the gate (v0.4.38).
+        // Every skip logs its reason (throttled: the ticker
+        // can hit this every refresh tick while dark).
+        val ageMs = now - lastNotifAt
+        when (Logic.refreshDecision(
+            snap.screenOn, Store.notifNoUpdateScreenOff(this),
+            plugFlip, snap.level != lastLevel, ageMs,
+            force, bypassGate, significant, refreshMs()
+        )) {
+            Logic.RefreshDecision.SKIP_SCREEN_OFF_GATE -> {
+                DiagLog.logThrottled(this, "I", "Notification",
+                    "Refresh skipped: screen-off gate " +
+                        "(Don't update when screen is off=on, " +
+                        "level ${snap.level}% unchanged, " +
+                        "age ${Logic.formatDuration(ageMs)}, " +
+                        "posts at 15m or on wake)",
+                    "notif-skip-gate", 15 * 60_000L)
+                lastScreenOn = false
+                return
+            }
+            Logic.RefreshDecision.SKIP_THROTTLE -> {
+                DiagLog.logThrottled(this, "I", "Notification",
+                    "Refresh skipped: throttle " +
+                        "(age ${ageMs}ms < refresh " +
+                        "${refreshMs()}ms, nothing significant)",
+                    "notif-skip-throttle", 15 * 60_000L)
+                return
+            }
+            Logic.RefreshDecision.SKIP_MIN_INTERVAL -> {
+                DiagLog.logThrottled(this, "I", "Notification",
+                    "Refresh skipped: minimum interval " +
+                        "(age ${ageMs}ms, no plug flip)",
+                    "notif-skip-min", 15 * 60_000L)
+                return
+            }
+            Logic.RefreshDecision.POST -> Unit
+        }
+        // Notifications off / channel None (v0.4.38 Chowkidar
+        // fix): this main ticker/wake/start path must check
+        // too, or it writes a fresh last_notif_t for a post
+        // the system dropped and stale recovery never fires.
+        val blockReason = Notify.monitorShowBlockReason(this)
+        if (blockReason != null) {
+            DiagLog.logThrottled(this, "E", "Notification",
+                "Refresh cannot show: $blockReason",
+                "notif-blocked-system", 60 * 60_000L)
+            return
+        }
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            // Build first (history load), then re-check monitoring
-            // just before posting: OFF tapped while this task ran
-            // must win over the notification, not be undone by it.
+            // Build first (history load), then re-check just
+            // before posting: OFF tapped (or boot-blocked set)
+            // while this task ran must win over the
+            // notification, not be undone by it.
             val notification = Notify.monitorNotification(this, snap)
-            if (!Store.monitoring(this)) return
+            if (!Logic.backgroundLaneAllowed(
+                    Store.monitoring(this), Store.bootBlocked(this))
+            ) return
             // Force keep on top: cancel + re-post with a fresh timestamp
             // so the shade re-sorts it above other notifications.
             if (Store.notifKeepTop(this)) nm.cancel(Notify.ID_MONITOR)
             nm.notify(Notify.ID_MONITOR, notification)
-            // OFF in the tiny window above: cancel our own post
-            // (stopService's cancelAll may already have run).
-            if (!Store.monitoring(this)) {
+            // OFF/blocked in the tiny window above: cancel our
+            // own post (the cancel may already have run).
+            if (!Logic.backgroundLaneAllowed(
+                    Store.monitoring(this), Store.bootBlocked(this))
+            ) {
                 nm.cancel(Notify.ID_MONITOR)
                 return
             }
+            if (wakeAt > 0L) {
+                val wakeMs = SystemClock.elapsedRealtime() - wakeAt
+                DiagLog.log(this,
+                    if (wakeMs > 5000L) "W" else "I", "Screen",
+                    "Notification updated ${wakeMs}ms after wake" +
+                        if (wakeMs > 5000L)
+                            " (over the 5s target)" else "")
+            }
+            DiagLog.logThrottled(this, "I", "Notification",
+                "Updated ${snap.level}% ${snap.stateLabel}",
+                "notif-refresh", 5 * 60_000L)
             lastNotifAt = now; lastLevel = snap.level
-            lastCharging = snap.charging; lastScreenOn = snap.screenOn
+            lastCharging = snap.plugged != 0; lastScreenOn = snap.screenOn
             lastCurrentMa = snap.currentMa
             lastTempC = snap.tempC
             Store.prefs(this).edit().putLong("last_notif_t", now).apply()
@@ -1033,14 +1541,16 @@ class MonitorService : Service() {
             if (Notify.postMonitor(this, snap)) {
                 lastNotifAt = System.currentTimeMillis()
                 lastLevel = snap.level
-                lastCharging = snap.charging
+                lastCharging = snap.plugged != 0
                 lastScreenOn = snap.screenOn
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!Store.monitoring(this)) {
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(this), Store.bootBlocked(this))
+        ) {
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE)
             } catch (_: Exception) {
@@ -1050,11 +1560,58 @@ class MonitorService : Service() {
             return START_NOT_STICKY
         }
         val snap = Battery.snapshot(this)
-        Store.runIo { refreshNotification(snap, force = true) }
+        Store.runIo {
+            refreshNotification(snap, force = true, bypassGate = true)
+        }
         return START_STICKY
     }
 
+    /**
+     * Swiped out of Recents (v0.4.35): ColorOS may kill the
+     * service right after this. Arm the watchdog for 1 minute
+     * (forced, sooner than any pending 15-minute trigger) and
+     * try to restart the service now, so the notification is
+     * refreshed within a minute instead of going stale for
+     * hours. Service OFF: nothing is armed or restarted.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        DiagLog.log(this, "W", "Service",
+            "Removed from Recents, restarting")
+        if (Logic.backgroundLaneAllowed(
+                Store.monitoring(this), Store.bootBlocked(this))
+        ) {
+            Watchdog.schedule(this, delayMs = 60_000L, force = true)
+            BackgroundJob.schedule(this)
+            BackgroundJob.scheduleSoon(this, 60_000L, force = true)
+            try {
+                val i = Intent(this, MonitorService::class.java)
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(i)
+                else startService(i)
+            } catch (_: Exception) {
+                // Background start blocked: the 1-minute
+                // watchdog still re-posts the notification.
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        // System-killed while Service is ON (v0.4.38): arm a
+        // 60-second watchdog/job instead of waiting for the
+        // next regular lane. Service OFF writes monitoring=
+        // false before stopping, and boot-blocked sets its
+        // flag first, so neither re-arms here.
+        val laneAllowed = Logic.backgroundLaneAllowed(
+            Store.monitoring(this), Store.bootBlocked(this))
+        DiagLog.log(this, "W", "Service",
+            "Service destroyed" +
+                if (laneAllowed)
+                    " while ON, watchdog/job armed for 60s"
+                else " (Service OFF or boot-blocked)")
+        if (laneAllowed) {
+            Watchdog.schedule(this, delayMs = 60_000L, force = true)
+            BackgroundJob.scheduleSoon(this, 60_000L, force = true)
+        }
         handler.removeCallbacks(ticker)
         receiver?.let {
             try {
@@ -1067,12 +1624,21 @@ class MonitorService : Service() {
 }
 
 /**
- * Watchdog alarm (v0.4.30): ColorOS can kill the foreground
- * service while discharging; the dynamic screen-on receiver
- * dies with it and the notification stays stale for hours.
- * An inexact 15-minute alarm (no new permission) wakes the
- * process, samples, re-posts the notification directly and
- * tries to restart the service. Cancelled on Service OFF.
+ * Watchdog alarm (v0.4.30, reworked v0.4.35): ColorOS can
+ * kill the foreground service while discharging; the dynamic
+ * screen-on receiver dies with it and the notification stays
+ * stale for hours (2026-12-29 screenshot: 10:45 AM copy still
+ * on the lockscreen at 1:45 PM).
+ *
+ * v0.4.35: one-shot setAndAllowWhileIdle chain instead of
+ * setInexactRepeating — inexact repeating alarms can be
+ * deferred for hours in Doze/OEM standby, while
+ * setAndAllowWhileIdle fires in Doze maintenance windows.
+ * Each fire re-arms the next one. schedule() is idempotent
+ * (next_watchdog_t): ensureService/onCreate no longer push
+ * the trigger 15 minutes further out on every call. No
+ * exact-alarm permission, no new permission at all. Cancelled on
+ * Service OFF.
  */
 object Watchdog {
     private fun pendingIntent(ctx: Context): PendingIntent {
@@ -1083,18 +1649,115 @@ object Watchdog {
         )
     }
 
-    fun schedule(ctx: Context) {
-        if (!Store.monitoring(ctx)) return
-        try {
+    /** Exact alarms allowed? Null = Android <12, not needed. */
+    fun exactAlarmGranted(ctx: Context): Boolean? {
+        if (Build.VERSION.SDK_INT < 31) return null
+        return try {
             val am = ctx.getSystemService(Context.ALARM_SERVICE)
                 as AlarmManager
-            am.setInexactRepeating(
-                AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + Logic.NOTIF_MAX_STALE_MS,
-                Logic.NOTIF_MAX_STALE_MS,
-                pendingIntent(ctx)
-            )
+            am.canScheduleExactAlarms()
         } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * App standby bucket (v0.4.38), 0 = unknown. Rare (40) /
+     * restricted (45) is where ColorOS/Doze defer alarms and
+     * jobs for hours; logged with every arm/fire and shown in
+     * Background health so deferral has a named cause.
+     */
+    fun standbyBucket(ctx: Context): Int {
+        if (Build.VERSION.SDK_INT < 28) return 0
+        return try {
+            val usm = ctx.getSystemService(
+                Context.USAGE_STATS_SERVICE)
+                as android.app.usage.UsageStatsManager
+            usm.appStandbyBucket
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    fun schedule(
+        ctx: Context,
+        delayMs: Long = Logic.WATCHDOG_INTERVAL_MS,
+        force: Boolean = false
+    ) {
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))
+        ) return
+        try {
+            val now = System.currentTimeMillis()
+            val elapsedNow = SystemClock.elapsedRealtime()
+            val prefs = Store.prefs(ctx)
+            val next = prefs.getLong("next_watchdog_t", 0L)
+            val nextElapsed = prefs.getLong("next_watchdog_elapsed", 0L)
+            val am = ctx.getSystemService(Context.ALARM_SERVICE)
+                as AlarmManager
+            // Idempotent, but re-assert the SAME trigger with
+            // the system (v0.4.36): if ColorOS dropped the
+            // alarm, the stored time alone used to block
+            // re-arming until it was already due. Re-setting
+            // the same instant never pushes it later.
+            if (!force && !Logic.watchdogShouldSchedule(next, now) &&
+                nextElapsed > elapsedNow
+            ) {
+                arm(am, ctx, nextElapsed)
+                return
+            }
+            val triggerElapsed = elapsedNow + delayMs
+            val lane = arm(am, ctx, triggerElapsed)
+            prefs.edit()
+                .putLong("next_watchdog_t", now + delayMs)
+                .putLong("next_watchdog_elapsed", triggerElapsed)
+                .apply()
+            // Arm evidence (v0.4.38): lane type, delay, exact
+            // state and standby bucket, so a deferred fire in
+            // a sent log names its cause. Throttled: heartbeat
+            // re-asserts do not reach this branch, chain fires
+            // arm once per interval.
+            DiagLog.logThrottled(ctx, "I", "Watchdog",
+                "Armed $lane in ${delayMs / 60000}m " +
+                    "(exact=${exactAlarmGranted(ctx) ?: "not needed"} " +
+                    "bucket=${Logic.standbyBucketLabel(standbyBucket(ctx))})",
+                "watchdog-arm-$lane", 5 * 60_000L)
+            if (exactAlarmGranted(ctx) == false) {
+                DiagLog.logThrottled(ctx, "W", "Watchdog",
+                    "Exact alarm not allowed: inexact lane can " +
+                        "be deferred by Doze/ColorOS past the " +
+                        "15m bound. Allow Alarms and reminders " +
+                        "for MiraVolt.",
+                    "watchdog-inexact", 6 * 60 * 60_000L)
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "E", "Watchdog",
+                "Schedule failed ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    /** Arm one trigger; returns the lane name for the log. */
+    private fun arm(
+        am: AlarmManager, ctx: Context, triggerElapsed: Long
+    ): String {
+        // Exact lane when the user allowed it (v0.4.36):
+        // setExactAndAllowWhileIdle fires on time in Doze and
+        // its receiver may start the foreground service.
+        // Without the permission the inexact allow-while-idle
+        // alarm is used; the app works either way, but Doze
+        // quota / standby bucket can defer it (v0.4.38 log).
+        return if (exactAlarmGranted(ctx) == true) {
+            am.setExactAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                triggerElapsed, pendingIntent(ctx)
+            )
+            "exact"
+        } else {
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                triggerElapsed, pendingIntent(ctx)
+            )
+            "inexact"
         }
     }
 
@@ -1105,6 +1768,12 @@ object Watchdog {
             am.cancel(pendingIntent(ctx))
         } catch (_: Exception) {
         }
+        try {
+            Store.prefs(ctx).edit()
+                .remove("next_watchdog_t")
+                .remove("next_watchdog_elapsed").apply()
+        } catch (_: Exception) {
+        }
     }
 }
 
@@ -1112,17 +1781,55 @@ class WatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (!Store.monitoring(context)) {
             Watchdog.cancel(context)
+            BackgroundJob.cancel(context)
             return
         }
+        if (Store.bootBlocked(context)) {
+            // Start-after-boot OFF and no app open / plug since
+            // boot: skip sample, notification, service restart
+            // AND the chain re-arm. Clearing next_watchdog_t
+            // lets the app-open/plug ensureService arm fresh.
+            Store.prefs(context).edit()
+                .remove("next_watchdog_t")
+                .remove("next_watchdog_elapsed").apply()
+            DiagLog.log(context, "W", "Watchdog",
+                "Fired but skipped: boot-blocked")
+            return
+        }
+        // Record the fire + re-arm the one-shot chain first
+        // (v0.4.35), so even if the work below is killed the
+        // next wake-up is already scheduled.
+        val expectedElapsed = Store.prefs(context)
+            .getLong("next_watchdog_elapsed", 0L)
+        val lateMs = Logic.watchdogLatenessMs(
+            expectedElapsed, SystemClock.elapsedRealtime())
+        Store.prefs(context).edit()
+            .putLong("last_watchdog_t", System.currentTimeMillis())
+            .apply()
+        // Lateness evidence (v0.4.38): a fire far past its
+        // trigger was deferred by Doze/ColorOS; the log now
+        // says by how much, on which lane, in which bucket.
+        DiagLog.log(context,
+            if (lateMs > Logic.WATCHDOG_DEFERRED_MS) "W" else "I",
+            "Watchdog",
+            "Fired (exact alarm " +
+                "${Watchdog.exactAlarmGranted(context) ?: "not needed"}, " +
+                "late ${Logic.formatDuration(lateMs)}, bucket=" +
+                "${Logic.standbyBucketLabel(Watchdog.standbyBucket(context))})" +
+                if (lateMs > Logic.WATCHDOG_DEFERRED_MS)
+                    " — alarm was deferred" else "")
+        Watchdog.schedule(context, force = true)
         val snap = Battery.snapshot(context)
         val pending = goAsync()
         val app = context.applicationContext
         Store.preloadAsync(app)
         Store.runIo {
             try {
-                if (Store.monitoring(app)) {
-                    Engine.process(app, snap)
+                if (Logic.backgroundLaneAllowed(
+                        Store.monitoring(app), Store.bootBlocked(app))
+                ) {
                     Notify.postMonitor(app, snap)
+                    Engine.process(app, snap)
                     Engine.ensureService(app)
                 }
             } finally {
@@ -1132,9 +1839,253 @@ class WatchdogReceiver : BroadcastReceiver() {
     }
 }
 
-/** Manifest receiver: plug/unplug, boot, battery low/okay — works when app is closed. */
+/**
+ * Second background lane (v0.4.35): a persisted periodic
+ * JobScheduler job (15 min, 5 min flex). Alarms and jobs are
+ * deferred by different OEM/Doze rules, so if one lane is
+ * held back the other still wakes the app to sample and
+ * refresh the notification. Persisted = survives reboot
+ * (RECEIVE_BOOT_COMPLETED already held). Schedule is
+ * idempotent (getPendingJob check); cancelled on Service
+ * OFF. BIND_JOB_SERVICE in the manifest is the system bind
+ * permission for the job service, not a user permission.
+ */
+object BackgroundJob {
+    const val JOB_ID = 4201
+    const val JOB_ID_SOON = 4202
+    const val PERIOD_MS = 15 * 60 * 1000L
+    const val FLEX_MS = 5 * 60 * 1000L
+
+    fun schedule(ctx: Context) {
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))
+        ) return
+        try {
+            val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE)
+                as JobScheduler
+            if (js.getPendingJob(JOB_ID) != null) return
+            val job = JobInfo.Builder(
+                JOB_ID, ComponentName(ctx, MonitorJobService::class.java)
+            )
+                .setPeriodic(PERIOD_MS, FLEX_MS)
+                .setPersisted(true)
+                .build()
+            // Result checked + logged (v0.4.38): a failed
+            // schedule used to vanish silently.
+            val result = js.schedule(job)
+            if (result != JobScheduler.RESULT_SUCCESS) {
+                DiagLog.log(ctx, "E", "Job",
+                    "Periodic job schedule failed (result $result, " +
+                        "bucket=${Logic.standbyBucketLabel(Watchdog.standbyBucket(ctx))})")
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "E", "Job",
+                "Periodic job schedule threw " +
+                    "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    /**
+     * One-off latency job chain (v0.4.36): a second JobScheduler
+     * shape beside the periodic job, re-armed on every fire.
+     * Periodic jobs and latency jobs are deferred by different
+     * OEM rules; both firing is harmless (sample dedupe).
+     * v0.4.38: 10m latency / 15m deadline (was 15/20, stale
+     * by design even when honoured), result checked + logged.
+     */
+    fun scheduleSoon(
+        ctx: Context,
+        delayMs: Long = Logic.WATCHDOG_INTERVAL_MS,
+        force: Boolean = false
+    ) {
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(ctx), Store.bootBlocked(ctx))
+        ) return
+        try {
+            val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE)
+                as JobScheduler
+            if (!force && js.getPendingJob(JOB_ID_SOON) != null) return
+            val job = JobInfo.Builder(
+                JOB_ID_SOON, ComponentName(ctx, MonitorJobService::class.java)
+            )
+                .setMinimumLatency(delayMs)
+                .setOverrideDeadline(delayMs + FLEX_MS)
+                .setPersisted(true)
+                .build()
+            val result = js.schedule(job)
+            if (result != JobScheduler.RESULT_SUCCESS) {
+                DiagLog.log(ctx, "E", "Job",
+                    "One-off job schedule failed (result $result, " +
+                        "bucket=${Logic.standbyBucketLabel(Watchdog.standbyBucket(ctx))})")
+            } else {
+                Store.prefs(ctx).edit().putLong(
+                    "next_jobsoon_t",
+                    System.currentTimeMillis() + delayMs).apply()
+            }
+        } catch (e: Exception) {
+            DiagLog.log(ctx, "E", "Job",
+                "One-off job schedule threw " +
+                    "${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    fun cancel(ctx: Context) {
+        try {
+            val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE)
+                as JobScheduler
+            js.cancel(JOB_ID)
+            js.cancel(JOB_ID_SOON)
+        } catch (_: Exception) {
+        }
+    }
+}
+
+class MonitorJobService : JobService() {
+    override fun onStartJob(params: JobParameters?): Boolean {
+        if (!Store.monitoring(this)) {
+            BackgroundJob.cancel(this)
+            return false
+        }
+        if (Store.bootBlocked(this)) {
+            // Persisted job survived a reboot the user opted
+            // out of measuring from: skip sample, notification
+            // and service restart. The periodic job itself is
+            // kept, so it works again once the flag clears
+            // (app open / plug / Service toggle).
+            DiagLog.log(this, "W", "Job",
+                "Fired but skipped: boot-blocked")
+            return false
+        }
+        Store.prefs(this).edit()
+            .putLong("last_job_t", System.currentTimeMillis()).apply()
+        DiagLog.log(this, "I", "Job",
+            "Fired (job ${params?.jobId ?: -1}, bucket=" +
+                "${Logic.standbyBucketLabel(Watchdog.standbyBucket(this))})")
+        // Force re-arm (v0.4.38): non-force could see the
+        // running job as still pending and let the one-off
+        // chain die after a single fire.
+        BackgroundJob.scheduleSoon(this, force = true)
+        val snap = Battery.snapshot(this)
+        val app = applicationContext
+        Store.preloadAsync(app)
+        Store.runIo {
+            try {
+                if (Logic.backgroundLaneAllowed(
+                        Store.monitoring(app), Store.bootBlocked(app))
+                ) {
+                    Notify.postMonitor(app, snap)
+                    Engine.process(app, snap)
+                    Engine.ensureService(app)
+                }
+            } finally {
+                jobFinished(params, false)
+            }
+        }
+        return true
+    }
+
+    override fun onStopJob(params: JobParameters?): Boolean {
+        // Stopped early (constraints/OEM): ask to reschedule
+        // only while the lane is allowed (Service ON and not
+        // boot-blocked); the periodic schedule continues anyway.
+        val reschedule = Logic.backgroundLaneAllowed(
+            Store.monitoring(this), Store.bootBlocked(this))
+        DiagLog.log(this, "W", "Job",
+            "Stopped early (job ${params?.jobId ?: -1}), " +
+                "reschedule=$reschedule")
+        return reschedule
+    }
+}
+
+/**
+ * Monitor notification dismissed (v0.4.36): while Service is
+ * ON it re-posts immediately and restarts the service. Only
+ * Service OFF (or force stop) keeps it away.
+ */
+class NotifDismissReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (!Logic.backgroundLaneAllowed(
+                Store.monitoring(context), Store.bootBlocked(context))
+        ) return
+        DiagLog.log(context, "W", "Notification",
+            "Dismissed while Service ON, re-posting")
+        val snap = Battery.snapshot(context)
+        val pending = goAsync()
+        val app = context.applicationContext
+        Store.runIo {
+            try {
+                Notify.postMonitor(app, snap)
+                Engine.ensureService(app)
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+}
+
+/**
+ * Manifest receiver: plug/unplug, boot, battery low/okay,
+ * app updated — works when app is closed. Screen on/unlock
+ * cannot be manifest receivers on Android 8+ (dynamic only,
+ * in MonitorService), which is why the watchdog/job lanes
+ * must resurrect the service before wake.
+ */
 class PowerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        DiagLog.installCrashHandler(context)
+        DiagLog.log(context, "I", "Power",
+            "Event ${intent.action?.substringAfterLast('.')}")
+        val bootAction = intent.action == Intent.ACTION_BOOT_COMPLETED
+        val plugAction = intent.action == Intent.ACTION_POWER_CONNECTED ||
+            intent.action == Intent.ACTION_POWER_DISCONNECTED
+        // Install-over (v0.4.38): updating kills the process,
+        // the FGS and its dynamic wake receiver; alarms may
+        // be dropped. Resurrect lanes + post here so measuring
+        // resumes without waiting for an app open.
+        val replacedAction =
+            intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+        if (replacedAction) {
+            Store.prefs(context).edit()
+                .remove("next_watchdog_t")
+                .remove("next_watchdog_elapsed").apply()
+            DiagLog.log(context, "I", "Power",
+                "App updated, restarting background lanes")
+        }
+        if (bootAction) {
+            // Always, before any early return (v0.4.35 fix):
+            // alarms do not survive reboot, so a stale
+            // next_watchdog_t must not make the idempotent
+            // schedule() skip re-arming on the next app open.
+            // Elapsed trigger too (v0.4.38): elapsedRealtime
+            // resets at reboot, a stale value is meaningless.
+            Store.prefs(context).edit()
+                .remove("next_watchdog_t")
+                .remove("next_watchdog_elapsed").apply()
+            // Service ON + start-after-boot OFF: block both
+            // background lanes (the persisted job survives
+            // reboot) until app open / plug / Service toggle.
+            Store.setBootBlocked(
+                context,
+                Store.monitoring(context) &&
+                    !Store.startAfterBoot(context)
+            )
+            if (Store.bootBlocked(context)) {
+                // The persisted job may have fired before this
+                // receiver and already started the service:
+                // stop it now. Light stop only — the periodic
+                // job is kept so it works once the flag clears
+                // (app open / plug / Service toggle).
+                Engine.stopForBootBlock(context)
+            }
+        } else if (plugAction) {
+            // Plugging/unplugging is a deliberate event:
+            // measuring resumes from here.
+            Store.clearBootBlocked(context)
+        } else if (Store.bootBlocked(context)) {
+            // Battery low/okay while boot-blocked must not
+            // sample or re-arm the lanes either.
+            return
+        }
         // Service master switch (Settings top): OFF = no background
         // monitoring/notification at all, boot and plug events included.
         // Start-after-boot choice applies only while the service is ON.
@@ -1174,7 +2125,20 @@ class PowerReceiver : BroadcastReceiver() {
                         action == Intent.ACTION_BOOT_COMPLETED
                     )
                 ) return@runIo
+                if (action != Intent.ACTION_POWER_CONNECTED &&
+                    action != Intent.ACTION_POWER_DISCONNECTED &&
+                    action != Intent.ACTION_BOOT_COMPLETED &&
+                    Store.bootBlocked(app)
+                ) return@runIo
                 if (action == Intent.ACTION_BOOT_COMPLETED) {
+                    // Alarms do not survive reboot (v0.4.35): the
+                    // stored next trigger would make the
+                    // idempotent schedule() skip re-arming, so
+                    // clear it and let ensureService arm fresh.
+                    // The persisted job survives on its own.
+                    Store.prefs(app).edit()
+                        .remove("next_watchdog_t")
+                        .remove("next_watchdog_elapsed").apply()
                     // Possible sudden-shutdown log (v0.4.5): honest
                     // "possible" — a normal restart with a big drop
                     // after a long gap looks the same from here.
@@ -1193,10 +2157,41 @@ class PowerReceiver : BroadcastReceiver() {
                     }
                 }
                 if (action == Intent.ACTION_POWER_DISCONNECTED) {
-                    Engine.finishSession(app, snap, System.currentTimeMillis())
+                    Engine.finishSession(app, snap,
+                        System.currentTimeMillis(), exactEvent = true)
                 }
+                if (action == Intent.ACTION_POWER_CONNECTED) {
+                    // Exact plug-in event (v0.4.37): receiver saw
+                    // the flip, charge period starts here.
+                    val t = System.currentTimeMillis()
+                    Store.prefs(app).edit()
+                        .putBoolean("period_charging", true)
+                        .putLong("period_start_t", t)
+                        .putLong("period_exact_t", t)
+                        .putString("period_source", "EVENT")
+                        .putLong("period_start_elapsed",
+                            SystemClock.elapsedRealtime())
+                        .putLong("period_start_uptime",
+                            SystemClock.uptimeMillis())
+                        .putInt("period_start_level", snap.level)
+                        .putBoolean("period_start_screen", snap.screenOn)
+                        .putInt("period_start_counter",
+                            snap.chargeCounterMah ?: -1)
+                        .apply()
+                    DiagLog.log(app, "I", "Period",
+                        "Plug-in event at ${snap.level}%, " +
+                            "period start recorded")
+                }
+                // Post directly first (v0.4.36): plug/unplug must
+                // refresh the notification without opening the
+                // app, even if the background FGS start is
+                // blocked. Then restart the service.
+                Notify.postMonitor(app, snap)
                 Engine.process(app, snap)
                 Engine.ensureService(app)
+                DiagLog.log(app, "I", "Power",
+                    "Handled ${action?.substringAfterLast('.')}, " +
+                        "notification posted, service start requested")
             } finally {
                 pending.finish()
             }

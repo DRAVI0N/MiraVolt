@@ -203,9 +203,12 @@ class V047Test {
         assertTrue(store.contains("getString(\"theme\", \"light\")"))
         assertTrue(main.contains("\"Dynamic colours\""))
         assertTrue(main.contains("dynamic_colours\", false"))
-        assertTrue(views.contains("0xFF050505"))
-        assertTrue(views.contains("0xFF0C0C0C"))
-        assertTrue(views.contains("0xFF101010"))
+        // v0.4.36: AMOLED surfaces live in Logic.surfacesFor.
+        val logicSrc = java.io.File(
+            "app/src/main/java/com/miravolt/app/Logic.kt").readText()
+        assertTrue(logicSrc.contains("0xFF050505"))
+        assertTrue(logicSrc.contains("0xFF0C0C0C"))
+        assertTrue(logicSrc.contains("0xFF101010"))
         assertTrue(main.contains("\"Animation intensity\""))
         assertTrue(main.contains("\"Vibration\""))
         assertTrue(views.contains("Logic.rippleColour"))

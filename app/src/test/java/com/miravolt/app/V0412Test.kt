@@ -32,7 +32,7 @@ class V0412Test {
             ), 0, 2 * hour, false, 7500
         )
         assertEquals(4f, p.totalPercent!!, 0.15f)
-        assertTrue(p.screenOffPercent!! > 2f)
+        assertTrue(p.unknownPercent!! > 2f) // v0.4.36 gap bucket
     }
 
     @Test
@@ -62,7 +62,8 @@ class V0412Test {
                 s(t0 + 2 * hour, 80, true, false, 6000)
             ), t0, t0 + 2 * hour, 50, 80, 7500, null
         )
-        assertEquals(30, d.screenOffPercent)
+        assertEquals(0, d.screenOffPercent) // v0.4.36 gap unknown
+        assertEquals(30, d.unknownPercent)
         assertEquals(2250f, d.gainedMah!!, 1f)
         // Counter reset DOWN while charging (3750 -> 3200, level
         // +3%) then sane +150: gained mAh must include the level

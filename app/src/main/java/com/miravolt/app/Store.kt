@@ -375,6 +375,37 @@ object Store {
     fun startAfterBoot(ctx: Context) =
         prefs(ctx).getBoolean("start_after_boot", true)
 
+    /**
+     * Transient (never exported in backups): set at boot when
+     * Service is ON but "Start measuring after boot" is OFF, so
+     * the persisted job / watchdog cannot bypass that choice.
+     * Cleared on app open, plug/unplug and Service toggle.
+     */
+    fun bootBlocked(ctx: Context) =
+        prefs(ctx).getBoolean("boot_blocked", false)
+
+    /**
+     * Transient (never exported): exact-alarm Home banner
+     * snooze (v0.4.38). Dismissing the banner hides it until
+     * this time (24h nag limit); the Settings/Permissions
+     * rows stay visible so the option never disappears.
+     */
+    fun exactAlarmSnoozeUntil(ctx: Context) =
+        prefs(ctx).getLong("exact_alarm_snooze_until", 0L)
+    fun snoozeExactAlarmBanner(ctx: Context, untilMs: Long) {
+        prefs(ctx).edit()
+            .putLong("exact_alarm_snooze_until", untilMs).apply()
+    }
+    fun setBootBlocked(ctx: Context, blocked: Boolean) {
+        // commit: the flag must survive an immediate process
+        // kill right after boot.
+        prefs(ctx).edit().putBoolean("boot_blocked", blocked).commit()
+    }
+    fun clearBootBlocked(ctx: Context) {
+        if (bootBlocked(ctx))
+            prefs(ctx).edit().remove("boot_blocked").apply()
+    }
+
     fun put(ctx: Context, key: String, value: Any) {
         val e = prefs(ctx).edit()
         when (value) {
@@ -423,6 +454,10 @@ object Store {
                 // v0.4.9 health voltage cross-check (mv + coarse flag).
                 if (s.voltageMv > 0) put("mv", s.voltageMv)
                 if (s.voltageCoarse) put("vc", true)
+                // v0.4.37 period identity + clock bases.
+                if (s.plugged >= 0) put("p", s.plugged)
+                if (s.elapsedMs >= 0) put("e", s.elapsedMs)
+                if (s.uptimeMs >= 0) put("u", s.uptimeMs)
             })
         }
         return arr.toString()
@@ -702,13 +737,22 @@ object Store {
             val c = o.opt("c"); val temp = o.opt("temp")
             val scr = o.opt("s"); val mah = o.opt("mah"); val w = o.opt("w")
             val mv = o.opt("mv"); val vc = o.opt("vc")
+            val pl = o.opt("p"); val el = o.opt("e"); val up = o.opt("u")
             if (c !is Boolean || temp !is Number ||
                 (scr != null && scr !is Boolean) ||
                 (mah != null && mah !is Number) ||
                 (w != null && w !is Number) ||
                 (mv != null && mv !is Number) ||
                 (vc != null && vc !is Boolean) ||
-                (mv != null && !Logic.isIntegralNumber(mv))
+                (mv != null && !Logic.isIntegralNumber(mv)) ||
+                (pl != null && !Logic.isIntegralNumber(pl)) ||
+                (el != null && !Logic.isIntegralNumber(el)) ||
+                (up != null && !Logic.isIntegralNumber(up)) ||
+                (pl is Number && pl.toInt() !in -1..31) ||
+                (el is Number && (el.toLong() < -1 ||
+                    el.toLong() > Logic.MAX_STORED_TS)) ||
+                (up is Number && (up.toLong() < -1 ||
+                    up.toLong() > Logic.MAX_STORED_TS))
             ) return damaged("history row $i")
             val mahInt = (mah as? Number)?.let {
                 if (it.toDouble() % 1.0 != 0.0) return damaged("history row $i")

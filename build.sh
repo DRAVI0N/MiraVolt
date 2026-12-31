@@ -45,7 +45,7 @@ $BT/aapt2 link -o $OUT/resources.apk \
   --manifest $OUT/AndroidManifest.xml \
   --java $OUT/gen \
   --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code 46 --version-name 0.4.34 \
+  --version-code 50 --version-name 0.4.38 \
   $OUT/res/*.flat
 
 echo "== aidl =="
@@ -75,6 +75,6 @@ $BT/apksigner sign \
   --key $TESTKEY_DIR/testkey.pk8 --cert $TESTKEY_DIR/testkey.x509.pem \
   --v1-signing-enabled true --v2-signing-enabled true \
   --v3-signing-enabled true --v4-signing-enabled false \
-  --out $OUT/MiraVolt_0.4.34.apk $OUT/aligned.apk
-$BT/apksigner verify --verbose $OUT/MiraVolt_0.4.34.apk
-ls -lh $OUT/MiraVolt_0.4.34.apk
+  --out $OUT/MiraVolt_0.4.38.apk $OUT/aligned.apk
+$BT/apksigner verify --verbose $OUT/MiraVolt_0.4.38.apk
+ls -lh $OUT/MiraVolt_0.4.38.apk

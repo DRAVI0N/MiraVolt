@@ -1,11 +1,231 @@
 # MiraVolt changelog
 
+## v0.4.38 (2026-12-31) — Notification never silently stale
+versionCode 50. No internet permission, no new permissions.
+Every existing option, setting, info row and history kept.
+351 unit tests pass (11 new V0438 stale-notification tests).
+Signed with the developer's own key; installs over
+previous own-key builds. Not phone-tested yet.
+
+- Screenshot: 2026-12-31 11:16 lockscreen, MiraVolt copy
+  40 minutes old (Used 1.1% in 12m recorded, 92%), MiraHz
+  6 minutes old. Audit of every path that can leave the
+  copy over 15 minutes old, and what closed it:
+- Exact alarm not allowed fell back to an inexact alarm
+  Doze/ColorOS can defer for hours, with guidance hidden
+  inside Diagnostics. Now: a Home banner on every open
+  until Alarms and reminders is allowed (Remind me
+  tomorrow snoozes it for a day), plus always-visible
+  rows in Settings > Notifications and Permissions and
+  the Diagnostics button. The option never disappears.
+- The watchdog chain ran at exactly the 15-minute stale
+  bound, so one deferral broke it by the whole deferral;
+  the one-off job was 15m latency / 20m deadline, stale by
+  design, and its re-arm could let the chain die. Now:
+  watchdog and one-off job run every 10 minutes (deadline
+  15m), the job chain force re-arms on every fire, and
+  schedule failures are checked and logged.
+- Wake/start refresh could be skipped by the "Don't
+  update when screen is off" gate (SCREEN_ON race, dark
+  restart at the same level leaving the basic copy).
+  Wake, unlock and service (re)start now always post;
+  the ticker still respects the gate, bounded at 15m,
+  and the setting subtitle says so honestly.
+- A system-killed service waited for the next lane;
+  install-over killed service + wake receiver with no
+  resurrection lane. Now onDestroy arms watchdog/job for
+  60 seconds (never on Service OFF/boot-blocked), and
+  MY_PACKAGE_REPLACED restarts lanes and posts after an
+  update without opening the app. Screen on/unlock
+  cannot be manifest receivers on Android 8+, so the
+  lanes must keep the service alive before wake.
+- Stale recovery: app open/resume and every background
+  lane post directly when the copy is 15m+ old or never
+  posted, instead of trusting a possibly blocked service
+  restart. Notifications turned off / channel set to
+  None in system settings no longer fake a fresh time.
+- Proof in the log: every skip decision now logs its
+  reason (screen-off gate, throttle, minimum interval,
+  lane blocked), watchdog arm/fire lines carry lane type,
+  exact-alarm state, standby bucket and lateness (a fire
+  over 2m late logs "alarm was deferred"), job failures
+  and stops log, wake posts over the 5s target warn.
+  Background health adds App standby bucket and
+  Notifications rows, so rare/restricted bucket or
+  blocked notifications show as the named cause.
+
+
+## v0.4.37 (2026-12-31) — Period never resets to 0s
+versionCode 49. No internet permission, no new permissions.
+Every existing option, setting, info row and history kept.
+340 unit tests pass (15 new V0437 period tests).
+Signed with the developer's own key; installs over
+previous own-key builds. Not phone-tested yet.
+
+- Root cause of the 2026-12-31 02:07 screenshot (fresh
+  notification, Used 0.0% (0 mAh) in 0s since unplug, Screen
+  on/off 0s, Deep sleep/Awake 0s, Active/Idle Measuring at
+  82% after long unplugged use): any period-state mismatch
+  rewrote the period start to "now" — a missed unplug while
+  the service was dead, a charging-status flicker, plugged-
+  not-charging, or the first wake after install-over. One
+  flicker sample or a 2% gauge bounce in history did the
+  same through the old derivation.
+- Fix, period derives from history: the last real
+  plug-to-unplug transition in the samples is the start;
+  service restart, process kill and install-over keep the
+  same period. A single flicker/blip sample with no level
+  or counter gain is ignored, and a quick 2% level bounce
+  with a flat/falling counter no longer resets Used. A
+  period already reset in the middle of continuous use
+  repairs itself from the samples.
+- Fix, honest label: "since unplug" only when the unplug
+  moment is actually known (recorded event or observed
+  transition). Otherwise the window reads "recorded" —
+  Used/screen/deep-sleep numbers come from that recorded
+  window, gaps stay Not observed, and 0s appears only when
+  nothing is recorded yet or the unplug just happened.
+- Period identity is the plug state, not the charging
+  status. Samples now store plug state and clock bases, so
+  deep sleep derives across restart; unknown sleep reads
+  Measuring, never a fake 0s.
+- Proof in the log: Diagnostics Event log gains Period
+  lines with the period start and its source (unplug event
+  / derived from history / fallback). Current session card
+  shows Period start with the same source. Drain card
+  since-unplug rows use the same resolved period, so one
+  flicker sample can no longer empty them to Measuring.
+
+## v0.4.36 (2026-12-30) — Stable background engine, honest numbers
+versionCode 48. No internet permission. One new OPTIONAL
+permission: SCHEDULE_EXACT_ALARM (user grants it in system
+settings; app works without it). Every existing option,
+setting, info row and history kept. 325 unit tests pass
+(19 new V0436 tests). TESTKEY signed build; sign with your
+own key before installing over an own-key build.
+Not phone-tested yet.
+
+- Root cause of the 2026-12-30 stale notification (8:37 PM
+  copy still on the lockscreen at 10:57 PM, fresh only after
+  opening the app): both wake lanes were inexact — the
+  setAndAllowWhileIdle watchdog and the periodic job can
+  both be deferred for hours by Doze/ColorOS standby, the
+  stored watchdog time blocked re-arming a dropped alarm,
+  and a background foreground-service restart can be blocked
+  with the failure swallowed silently. Battery exemption
+  alone does not fix any of those.
+- Fix, exact-alarm lane: with "Alarms & reminders" allowed
+  (Diagnostics > Background health > Allow exact alarm) the
+  15-minute watchdog is exact and may restart the service.
+  Without it the inexact lanes still run. The watchdog also
+  re-asserts its existing trigger with the system instead
+  of trusting a stored time, and a one-off latency job chain
+  runs beside the periodic job.
+- Fix, plug/unplug: the manifest receiver now posts the
+  notification directly before restarting the service, so
+  unplugging refreshes it without opening the app even if
+  the service start is blocked.
+- Fix, screen on/unlock: refresh runs before sampling and
+  the log records the measured wake-to-update time
+  (target under 5 seconds).
+- Fix, notification never vanishes while Service is ON:
+  dismissing it re-posts it, the service heartbeat re-posts
+  a missing copy, Recents swipe arms a 1-minute restart.
+  Only Service OFF stops it. Force stop is an Android hard
+  limit: nothing can run after it until the app is opened.
+- Fix, invented screen-off drain: sample gaps over 30
+  minutes are now "Not observed" with their drain labelled
+  est. and no %/h. Screen on/off rates come only from
+  observed segments; deep sleep stays clock-measured,
+  awake screen-off reads unknown across a gap. The
+  screenshot shape (2h20m gap) no longer reads Screen off
+  10.3%/h.
+- New, Diagnostics Event log (MiraHz shape): newest first,
+  grouped repeats, search, manual Info/Warning/Error filter
+  popup, Refresh/Copy/Share/Delete, 2MB cap auto-trim to
+  the newest 1MB. Service, watchdog, job, notification,
+  plug/unplug, screen, sample gaps and crashes are logged.
+  Background health adds Last sample, Exact alarm, Next
+  watchdog and Recent sample gaps.
+- Fix, App Usage double count: screen time now comes from
+  usage-event foreground intervals, merged per app and
+  unioned for the total, so overlaps count once and the
+  total matches system screen-on instead of reading
+  14h15m beside 3h26m. Per-app mAh uses the corrected
+  times. Background (vampire) foreground uses the same
+  intervals.
+- Fix, accent mismatch: Light/Dark/AMOLED surfaces (bg,
+  cards, tiles, sheets, dock, inputs) now derive from the
+  chosen accent; no fixed violet/lavender tint remains when
+  the accent changes. Widget and notification colour
+  follow the accent too. Launcher icon keeps its identity.
+- Stability: crash handler leaves evidence in the log,
+  notification age seeds from the last real post, usage
+  event scan is capped, log writes never block callers.
+
+## v0.4.35 (2026-12-29) — Background updates that actually wake up
+versionCode 47. No internet permission, no new permissions.
+Every existing option, setting, info row and history kept.
+306 unit tests pass (25 new V0435 background/screen-on tests).
+Signed with the developer's own key; installs over
+previous own-key builds. Not phone-tested.
+
+- Fix, stale notification (2026-12-29 screenshot: lockscreen
+  copy from 10:45 AM still shown at 1:45 PM): the watchdog
+  was an inexact repeating 15-minute alarm, which Doze and
+  ColorOS standby can defer for hours, and every service
+  start/app open reset its first trigger another 15 minutes
+  out. Now a one-shot setAndAllowWhileIdle chain: each fire
+  re-arms the next, and scheduling is idempotent — a pending
+  trigger is never pushed later. No exact-alarm permission.
+- New, second background lane: a persisted periodic
+  JobScheduler job (15 min, 5 min flex) that samples,
+  re-posts the notification and restarts the service, so if
+  one lane is held back by the system the other still wakes
+  the app. Both lanes are cancelled when Service is OFF.
+- Fix, Recents swipe: removing MiraVolt from Recents now
+  arms the watchdog for 1 minute and tries to restart the
+  service immediately, instead of leaving a stale
+  notification behind if ColorOS kills the service.
+- Fix, Screen-on mismatch (Screen on 34m beside Screen-on
+  since unplug 4m): both Home cards now read one shared
+  current-period calculation. While charging the Drain row
+  reads "Screen-on this charge"; the row is always kept.
+- New, Diagnostics "Background health" card: Service on/off,
+  last notification update, last watchdog, last background
+  job and service heartbeat (time + age), and whether
+  battery optimization is exempt. If not exempt, an "Open
+  battery settings" button opens the system list — MiraVolt
+  requests no permission and changes nothing itself. The
+  same lines are included in copied diagnostics.
+- Fix, start-after-boot respected by both lanes: the
+  persisted job survives reboot, so with Service ON and
+  "Start measuring after boot" OFF it could sample, post
+  the notification and restart the service after a restart.
+  Boot now always clears the stale watchdog trigger and
+  sets a transient boot-blocked flag; both lanes (and
+  battery low/okay) skip sampling/posting/restarting while
+  it is set. Opening the app, plugging/unplugging, or
+  toggling Service clears it and measuring resumes. The
+  flag is never included in backups. The service itself is
+  covered too: if the persisted job fires before the boot
+  receiver and starts it, the boot receiver stops it again
+  (the job is kept for when the flag clears), and the
+  service start, ticker, dynamic receiver, notification
+  refresh and every sample/alert path re-check the flag, so
+  nothing samples or posts while boot-blocked.
+- Honest period start: if a plug/unplug flip happened while
+  the service was dead, the period still starts when
+  MiraVolt discovers it — it is not backdated to a guessed
+  time, so the period can read shorter than the system's
+  "last charged" time. Background health now shows why.
+
 ## v0.4.34 (2026-12-28) — Electric current on top, App usage left
 versionCode 46. No internet permission, no new permissions.
 Every existing option, setting, info row and history kept.
 281 unit tests pass (4 new V0434 placement tests).
-TESTKEY signed build; sign with your own key before
-installing over an own-key build. Not phone-tested.
+Signed with the developer's own key; installs over
+previous own-key builds. Not phone-tested.
 
 - Change, Home card placement (user order from the 0.4.33
   screenshot, big empty space under Overnight prediction):
@@ -26,8 +246,8 @@ installing over an own-key build. Not phone-tested.
 versionCode 45. No internet permission, no new permissions.
 Every existing option, setting, info row and history kept.
 277 unit tests pass (7 new V0433 layout/order/title/no-loss).
-TESTKEY signed build; sign with your own key before
-installing over an own-key build. Not phone-tested.
+Signed with the developer's own key; installs over
+previous own-key builds. Not phone-tested.
 
 - Change, Home importance order (user-approved preview):
   hero full width (level %, state/temp/plugged chips, Time

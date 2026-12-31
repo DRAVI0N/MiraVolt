@@ -178,9 +178,11 @@ class V0411Test {
             Logic.Sample(2 * hour, 76, false, 30f, true, 5700)
         )
         val p = Logic.periodStats(samples, 0, 2 * hour, false, 7500)
-        assertEquals(1800000L, p.screenOnMs)
+        // v0.4.36: 2h gap is unknown, not split by guess.
+        assertEquals(0L, p.screenOnMs)
+        assertEquals(2 * hour, p.unknownMs)
         assertEquals(4f, p.totalPercent!!, 0.1f)
-        assertTrue(p.screenOffPercent!! > 0f)
-        assertTrue(p.screenOnPercent!! < p.totalPercent!!)
+        assertEquals(4f, p.unknownPercent!!, 0.1f)
+        assertEquals(0f, p.screenOffPercent!!, 0.1f)
     }
 }
