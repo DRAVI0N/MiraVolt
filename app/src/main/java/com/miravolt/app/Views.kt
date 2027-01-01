@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.content.res.ColorStateList
 import android.view.Gravity
@@ -88,8 +89,11 @@ object Theme {
             sheet = surf.sheet, dock = surf.dock
         )
         Ui.currentAccent = accent
+        val glass = Store.glassOn(ctx)
         return base.copy(
-            glass = Store.glassOn(ctx),
+            muted = if (glass) Logic.glassMuted(surf.muted, surf.text)
+                else surf.muted,
+            glass = glass,
             motion = Store.motionOn(ctx),
             intensity = Store.animationIntensity(ctx),
             vibration = Store.vibrationOn(ctx),
@@ -341,6 +345,33 @@ object Ui {
     /** Accent for ripples (M30): set on every Theme.palette() call. */
     @Volatile var currentAccent: Int = 0xFF7C00E6.toInt()
 
+    /** Accent text colour: plain surface normally; in glass
+     *  mode guaranteed >= 4.5:1 over gradient + blobs +
+     *  glass surface (group titles, card accents, dock). */
+    fun accentText(pal: Palette, surface: Int): Int = when {
+        !pal.glass -> Logic.accentTextOn(pal.accent, surface, pal.text)
+        surface == pal.bg -> Logic.accentTextOnGlass(
+            pal.accent, pal.bg, pal.dark, pal.text)
+        else -> Logic.accentTextOnGlassSurface(
+            pal.accent, surface, pal.bg, pal.dark, pal.text)
+    }
+
+    /** Selected dock tab/dash colour. The MiraHz blend toward
+     *  raw accent stays in opaque mode; glass uses the
+     *  contrast-guaranteed accent text colour unblended. */
+    fun dockSelected(pal: Palette): Int =
+        if (pal.glass) accentText(pal, pal.dock)
+        else Logic.dockSelectedColor(
+            pal.accent, accentText(pal, pal.dock), pal.dark)
+
+    /** Dock dash colour: the dash floats above the dock over
+     *  the page background, so glass mode guarantees it
+     *  against both. Opaque mode = selected colour. */
+    fun dockDash(pal: Palette): Int =
+        if (pal.glass) Logic.accentTextOnGlassAll(
+            pal.accent, pal.bg, pal.dock, pal.dark, pal.text)
+        else dockSelected(pal)
+
     fun rounded(color: Int, radiusDp: Float, ctx: Context): GradientDrawable =
         GradientDrawable().apply {
             setColor(color)
@@ -374,14 +405,21 @@ object Ui {
             (it.getDrawable(0) as? GradientDrawable)?.setStroke(ctx.dp(1), pal.outline)
         } else rippleCard(ctx, android.graphics.Color.TRANSPARENT, 999f)
 
-    /** Bottom-sheet surface: top corners 28dp, bottom 0, opaque. */
-    fun sheetBg(ctx: Context, pal: Palette): GradientDrawable {
+    /** Bottom-sheet surface: top corners 28dp, bottom 0.
+     *  Glass + real window blur behind it = lower alpha so the
+     *  blurred backdrop shows; Glass without blur available =
+     *  near-opaque fallback alpha (styleDialog decides). */
+    fun sheetBg(
+        ctx: Context, pal: Palette, alphaOverride: Int? = null
+    ): GradientDrawable {
         val r = 28f * ctx.resources.displayMetrics.density
         return GradientDrawable().apply {
-            // AMOLED sheet #050505; Glass keeps the same base colour
-            // at sheet alpha, geometry never changes.
-            setColor(if (pal.glass)
-                Logic.withAlpha(pal.sheet, 242) else pal.sheet)
+            // AMOLED sheet #050505; Glass keeps the same base
+            // colour at sheet alpha, geometry never changes.
+            setColor(if (pal.glass) Logic.withAlpha(
+                pal.sheet,
+                alphaOverride ?: Logic.glassSheetAlpha(pal.dark)
+            ) else pal.sheet)
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
         }
     }
@@ -390,9 +428,11 @@ object Ui {
     fun inputBg(ctx: Context, pal: Palette) = rounded(pal.cardAlt, 16f, ctx)
 
     /**
-     * Card/header/dock surface. Glass style: semi-transparent frosted fill
-     * with a light border (no blur, performance-safe); otherwise the
-     * classic solid card. Ripple stays inside the rounded shape.
+     * Card/header/dock surface. Glass style (v0.4.40): REAL
+     * backdrop blur slice (GlassBlur.kt captures + blurs what
+     * is behind the surface) under a saturated translucent
+     * tint with edge shine; otherwise the classic solid card.
+     * Ripple stays inside the rounded shape.
      */
     fun surface(
         ctx: Context, pal: Palette, radiusDp: Float = 20f,
@@ -410,24 +450,47 @@ object Ui {
             val mask = rounded(Color.WHITE, radiusDp, ctx)
             return RippleDrawable(ColorStateList.valueOf(Logic.rippleColour(pal.accent)), base, mask)
         }
-        val fill = Logic.withAlpha(baseColor, Logic.glassCardAlpha(pal.dark))
-        val glass = GradientDrawable().apply {
-            setColor(fill)
-            cornerRadius = radiusDp * ctx.resources.displayMetrics.density
-            setStroke(
-                ctx.dp(1),
-                Logic.withAlpha(0xFFFFFFFF.toInt(), if (pal.dark) 90 else 165)
-            )
+        // Liquid glass: saturated translucent fill with a
+        // top-light gradient, bright edge shine and an inset
+        // highlight line just inside the border.
+        val saturated = Logic.glassFillColor(baseColor, pal.accent, pal.dark)
+        val alpha = Logic.glassCardAlpha(pal.dark)
+        val top = Logic.withAlpha(
+            Logic.blendArgb(saturated, 0xFFFFFFFF.toInt(),
+                if (pal.dark) 0.04 else 0.35), alpha)
+        val bottom = Logic.withAlpha(saturated, alpha)
+        val density = ctx.resources.displayMetrics.density
+        val body = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(top, bottom)).apply {
+            cornerRadius = radiusDp * density
+            setStroke(ctx.dp(1), Logic.withAlpha(
+                0xFFFFFFFF.toInt(), Logic.glassEdgeAlpha(pal.dark)))
         }
+        val inset = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            cornerRadius = (radiusDp - 1f).coerceAtLeast(0f) * density
+            setStroke(ctx.dp(1), Logic.withAlpha(
+                0xFFFFFFFF.toInt(),
+                Logic.glassHighlightAlpha(pal.dark)))
+        }
+        val tint = LayerDrawable(arrayOf(body, inset)).apply {
+            setLayerInset(1, ctx.dp(1), ctx.dp(1), ctx.dp(1), ctx.dp(1))
+        }
+        // Blurred backdrop slice under the tint (v0.4.40).
+        val glass = GlassSurfaceDrawable(tint, radiusDp * density)
         if (!clickable) return glass
         val mask = rounded(Color.WHITE, radiusDp, ctx)
         return RippleDrawable(ColorStateList.valueOf(Logic.rippleColour(pal.accent)), glass, mask)
     }
 
-    /** Dock surface: always opaque (MiraHz), Glass on or off, so page
-     *  content never shows through the floating dock. */
-    fun dockSurface(ctx: Context, pal: Palette): GradientDrawable =
-        rounded(pal.dock, 36f, ctx).apply {
+    /** Dock surface: opaque normally; liquid glass (edge
+     *  shine + inset highlight) only with the Glass trial on. */
+    fun dockSurface(
+        ctx: Context, pal: Palette
+    ): android.graphics.drawable.Drawable =
+        if (pal.glass) surface(ctx, pal, 36f, baseColor = pal.dock)
+        else rounded(pal.dock, 36f, ctx).apply {
             if (pal.dark) setStroke(
                 ctx.dp(1), Logic.blendArgb(pal.dock, pal.text, 0.14)
             )
@@ -451,7 +514,24 @@ object Ui {
     fun styleDialog(dialog: AlertDialog, pal: Palette) {
         val ctx = dialog.context
         dialog.window?.apply {
-            setBackgroundDrawable(sheetBg(ctx, pal))
+            // Glass sheets (v0.4.40): REAL system cross-window
+            // backdrop blur behind the sheet window (API 31+),
+            // the same mechanism as lockscreen cards. When the
+            // device has cross-window blur disabled (battery
+            // saver / OEM setting) or API <31, the sheet falls
+            // back to near-opaque alpha so text stays readable
+            // — honestly no blur there, never fake tint blur.
+            val blurOk = pal.glass &&
+                android.os.Build.VERSION.SDK_INT >= 31 && try {
+                    val wm = ctx.getSystemService(
+                        android.view.WindowManager::class.java)
+                    wm?.isCrossWindowBlurEnabled == true
+                } catch (_: Exception) { false }
+            setBackgroundDrawable(sheetBg(
+                ctx, pal,
+                alphaOverride = if (pal.glass && !blurOk)
+                    Logic.glassSheetFallbackAlpha() else null
+            ))
             setGravity(Gravity.BOTTOM)
             setLayout(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
@@ -468,6 +548,15 @@ object Ui {
                 attributes = attributes.apply {
                     windowAnimations = if (pal.motion)
                         R.style.SheetAnimation else 0
+                    if (blurOk) {
+                        flags = flags or
+                            android.view.WindowManager.LayoutParams
+                                .FLAG_BLUR_BEHIND or
+                            android.view.WindowManager.LayoutParams
+                                .FLAG_DIM_BEHIND
+                        blurBehindRadius =
+                            ctx.dp(Logic.glassSheetBlurRadiusDp())
+                    }
                 }
             } catch (_: Exception) { }
         }
@@ -525,7 +614,7 @@ object Ui {
                     background = rippleCard(context, pal.accent, 999f)
                 } else {
                     // Cancel: 16sp bold accent text, no filled pill.
-                    setTextColor(Logic.accentTextOn(pal.accent, pal.sheet, pal.text))
+                    setTextColor(accentText(pal, pal.sheet))
                     background = rippleCard(
                         context, android.graphics.Color.TRANSPARENT, 999f
                     )
@@ -737,7 +826,7 @@ object Ui {
      */
     fun groupTitle(ctx: Context, pal: Palette, title: String): TextView =
         text(ctx, title.uppercase(), 11f,
-            Logic.accentTextOn(pal.accent, pal.bg, pal.muted),
+            accentText(pal, pal.bg),
             bold = true, mono = true)
             .apply {
                 letterSpacing = 0.08f
@@ -788,6 +877,142 @@ object Ui {
 }
 
 /** Big battery ring with percentage and state in the centre. */
+/**
+ * Premium animated glass background (v0.4.39, Glass trial ON
+ * only): large soft accent blobs drift on slow 14-18s sine
+ * paths over the theme gradient. Radial-gradient falloff is
+ * the native blur/saturate look. Motion OFF or animator
+ * scale 0 = one static frame. Animation stops when detached,
+ * hidden, or the window is not visible (screen off /
+ * background = no battery drain), throttled to ~30fps.
+ */
+class AnimatedGlassBackground(
+    ctx: Context, private val pal: Palette
+) : View(ctx) {
+    /** Called when a new blob frame is drawn, so the backdrop
+     *  blur engine can re-capture lazily (v0.4.40). */
+    var onFrame: (() -> Unit)? = null
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val matrix = android.graphics.Matrix()
+    private var running = false
+    private var accumulatedMs: Long
+        get() = sharedAccumulatedMs
+        set(value) { sharedAccumulatedMs = value }
+    private var cachedW = 0f
+    private var cachedH = 0f
+    private var baseShader: android.graphics.LinearGradient? = null
+    private val blobShaders =
+        arrayOfNulls<android.graphics.RadialGradient>(
+            Logic.GLASS_BLOB_COUNT)
+    private var startedAt = 0L
+    private var lastFrameAt = 0L
+    private val choreographer = android.view.Choreographer.getInstance()
+    private val frameCallback = object :
+        android.view.Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!running) return
+            val now = android.os.SystemClock.uptimeMillis()
+            if (now - lastFrameAt >= 33L) {
+                lastFrameAt = now
+                invalidate()
+                onFrame?.invoke()
+            }
+            choreographer.postFrameCallback(this)
+        }
+    }
+
+    private fun motionAllowed(): Boolean =
+        pal.motion && animatorScaleOf(context) != 0f
+
+    fun start() {
+        if (running || !motionAllowed()) return
+        running = true
+        startedAt = android.os.SystemClock.uptimeMillis()
+        choreographer.postFrameCallback(frameCallback)
+    }
+
+    fun stop() {
+        if (!running) return
+        running = false
+        accumulatedMs +=
+            android.os.SystemClock.uptimeMillis() - startedAt
+        choreographer.removeFrameCallback(frameCallback)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (visibility == VISIBLE) start()
+    }
+
+    override fun onDetachedFromWindow() {
+        stop()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onVisibilityChanged(
+        changedView: View, visibility: Int
+    ) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE) start() else stop()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE) start() else stop()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat(); val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        // Theme gradient base (cached per size).
+        if (baseShader == null || cachedW != w || cachedH != h) {
+            cachedW = w; cachedH = h
+            baseShader = android.graphics.LinearGradient(
+                0f, 0f, 0f, h,
+                Logic.glassGradientTop(pal.bg, pal.accent, pal.dark),
+                pal.bg, android.graphics.Shader.TileMode.CLAMP)
+            blobShaders.fill(null)
+        }
+        paint.shader = baseShader
+        paint.alpha = 255
+        canvas.drawRect(0f, 0f, w, h, paint)
+        val elapsed = accumulatedMs + if (running)
+            android.os.SystemClock.uptimeMillis() - startedAt
+            else 0L
+        val minSide = minOf(w, h)
+        for (i in 0 until Logic.GLASS_BLOB_COUNT) {
+            val (fx, fy) = Logic.glassBlobCenter(i, elapsed)
+            val cx = fx * w; val cy = fy * h
+            val radius = Logic.glassBlobRadiusFraction(i) * minSide
+            val colour = Logic.glassBlobColor(pal.accent, i, pal.dark)
+            val peak = Logic.glassBlobAlpha(pal.dark)
+            val shader = blobShaders[i] ?: android.graphics
+                .RadialGradient(
+                    0f, 0f, radius,
+                    intArrayOf(
+                        Logic.withAlpha(colour, peak),
+                        Logic.withAlpha(colour, peak / 2),
+                        Logic.withAlpha(colour, 0)
+                    ),
+                    floatArrayOf(0f, 0.55f, 1f),
+                    android.graphics.Shader.TileMode.CLAMP
+                ).also { blobShaders[i] = it }
+            matrix.setTranslate(cx, cy)
+            shader.setLocalMatrix(matrix)
+            paint.shader = shader
+            canvas.drawCircle(cx, cy, radius, paint)
+        }
+        paint.shader = null
+    }
+
+    companion object {
+        // Shared across screen rebuilds: blobs keep drifting
+        // from where they were, never jump on navigation.
+        @Volatile private var sharedAccumulatedMs = 0L
+    }
+}
+
 class RingView(ctx: Context, private val pal: Palette) : View(ctx) {
     var level: Int = 0
     var centerTop: String = ""

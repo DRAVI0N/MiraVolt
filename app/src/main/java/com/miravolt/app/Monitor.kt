@@ -1049,7 +1049,7 @@ object Engine {
             // level takes the accent, labels stay readable.
             fun styleWidget(views: RemoteViews) {
                 views.setTextColor(R.id.widget_level,
-                    Logic.accentTextOn(pal.accent, 0xFF1E1E1E.toInt(),
+                    Logic.accentTextOn(pal.accent, 0xFF2A2A2A.toInt(),
                         0xFFFFFFFF.toInt()))
                 views.setTextColor(R.id.widget_state, 0xFFD8D8D8.toInt())
                 views.setTextColor(R.id.widget_temp, 0xFFBDBDBD.toInt())

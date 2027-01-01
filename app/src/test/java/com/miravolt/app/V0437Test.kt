@@ -419,8 +419,8 @@ class V0437Test {
             File("app/build.gradle"), File("build.gradle")
         ).firstOrNull { it.isFile }?.readText() ?: ""
         if (gradle.contains("versionCode")) {
-            assertTrue(gradle.contains("versionCode 50"))
-            assertTrue(gradle.contains("0.4.38"))
+            assertTrue(gradle.contains("versionCode 52"))
+            assertTrue(gradle.contains("0.4.40"))
         }
     }
 }

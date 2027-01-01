@@ -6,11 +6,11 @@ module, no AndroidX, **no internet permission**, no account, no ads.
 
 **No internet connection needed** — MiraVolt works fully offline.
 
-**Download:** [MiraVolt 0.4.38 release](https://github.com/DRAVI0N/MiraVolt/releases/tag/v0.4.38)
+**Download:** [MiraVolt 0.4.40 release](https://github.com/DRAVI0N/MiraVolt/releases/tag/v0.4.40)
 (APK + Kotlin source ZIP + APKTool M smali source ZIP)
 
 - Package `com.miravolt.app`
-- Version **0.4.38** (versionCode 50), minSdk 26, targetSdk 35
+- Version **0.4.40** (versionCode 52), minSdk 26, targetSdk 35
 - Optional read-only Shizuku extras (`dev.rikka.shizuku:api/provider:13.1.5`);
   the app works fully without Shizuku
 
@@ -32,6 +32,15 @@ module, no AndroidX, **no internet permission**, no account, no ads.
 - MiraHz-matching UI: floating header and dock with spill glow and
   top dash indicator, jelly switches, bottom-sheet dialogs, bento-grid Home,
   sorted Settings with one row per feature
+- Premium animated background + liquid glass (v0.4.39, Glass
+  trial on only, default off): slow accent blobs, glass cards/dock
+- Real backdrop blur (v0.4.40, Glass on): captured + blurred
+  backdrop behind cards/header/dock/pill, system window blur
+  behind sheets; Used % reconciles to the level drop
+- Save animation everywhere (v0.4.39): option sheets with accent
+  border select and Save button text change, morph save button
+  (pill shrinks to a circle, green tick only on real success,
+  red X on error, red for destructive), pill toast with View
 
 Honest numbers: estimates are labelled, and odd values reported by a
 phone are shown as reported instead of being replaced with invented
@@ -41,7 +50,7 @@ clean numbers.
 
 Canonical: Gradle 8.9 + AGP 8.7.3 + Kotlin 2.0.21
 (`:app:assembleRelease`, `:app:testDebugUnitTest`). Needs Android SDK
-platform 35. 351 unit tests pass in v0.4.38.
+platform 35. 374 unit tests pass in v0.4.40.
 
 `build.sh` is an equivalent manual pipeline (aapt2 + kotlinc + d8 +
 apksigner) used on the build VM. It expects JDK 17, kotlinc, SDK

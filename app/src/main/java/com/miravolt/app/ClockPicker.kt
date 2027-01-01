@@ -213,38 +213,51 @@ object ClockPicker {
         }
         refresh()
 
-        val dialog = AlertDialog.Builder(ctx)
-            .setView(root)
-            .setPositiveButton("OK", null)
-            .setNegativeButton("Cancel", null)
-            .create()
-        dialog.setOnShowListener {
-            Ui.styleDialog(dialog, pal)
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                if (keyboardMode) {
-                    val h = hourField.text.toString().trim().toIntOrNull()
-                    val m = minField.text.toString().trim().toIntOrNull()
-                    // Invalid keyboard input: show the error and keep the
-                    // picker open instead of silently keeping the old time.
-                    if (h == null || h !in 1..12 || m == null || m !in 0..59) {
-                        kbError.text =
-                            "Enter hour 1–12 and minute 0–59"
-                        kbError.visibility = View.VISIBLE
-                        if (h == null || h !in 1..12) {
-                            hourField.error = "1–12"
-                            hourField.requestFocus()
-                        } else {
-                            minField.error = "0–59"
-                            minField.requestFocus()
-                        }
-                        return@setOnClickListener
+        // Save animation (v0.4.39): shared morph button;
+        // invalid keyboard input shakes it and keeps the
+        // picker open — no tick for a time that was not saved.
+        lateinit var dialog: AlertDialog
+        val saveBtn = MorphSaveButton(ctx, pal, "Save wake-up time")
+        saveBtn.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, ctx.dp(52))
+            .apply { topMargin = ctx.dp(14) }
+        saveBtn.onTap = tap@{
+            if (keyboardMode) {
+                val h = hourField.text.toString().trim().toIntOrNull()
+                val m = minField.text.toString().trim().toIntOrNull()
+                if (h == null || h !in 1..12 || m == null || m !in 0..59) {
+                    kbError.text = "Enter hour 1\u201312 and minute 0\u201359"
+                    kbError.visibility = View.VISIBLE
+                    if (h == null || h !in 1..12) {
+                        hourField.error = "1\u201312"
+                        hourField.requestFocus()
+                    } else {
+                        minField.error = "0\u201359"
+                        minField.requestFocus()
                     }
-                    setHour12(h); min = m
+                    saveBtn.shakeError()
+                    dialog.window?.decorView?.let { decor ->
+                        PillToast.showIn(
+                            decor as android.view.ViewGroup, pal,
+                            "Enter hour 1\u201312 and minute 0\u201359",
+                            PillKind.ERROR)
+                    }
+                    return@tap
                 }
+                setHour12(h); min = m
+            }
+            if (!saveBtn.beginWorking()) return@tap
+            try {
                 onPick(hour, min)
-                dialog.dismiss()
+                saveBtn.finish(true) { dialog.dismiss() }
+            } catch (_: Exception) {
+                saveBtn.finish(false)
             }
         }
+        root.addView(saveBtn)
+        root.addView(morphCancelText(ctx, pal) { dialog.dismiss() })
+        dialog = AlertDialog.Builder(ctx).setView(root).create()
+        dialog.setOnShowListener { Ui.styleDialog(dialog, pal) }
         dialog.show()
     }
 

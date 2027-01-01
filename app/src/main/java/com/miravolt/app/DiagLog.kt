@@ -108,6 +108,16 @@ object DiagLog {
         }
     }
 
+    /** Clear and verify the file is really empty.
+     *  IO thread only (flush waits for the writer). */
+    fun clearVerified(ctx: Context): Boolean {
+        clear(ctx)
+        return try {
+            val f = File(ctx.applicationContext.filesDir, FILE)
+            !f.exists() || f.length() == 0L
+        } catch (_: Exception) { false }
+    }
+
     fun clear(ctx: Context) {
         val app = ctx.applicationContext
         writer.execute {

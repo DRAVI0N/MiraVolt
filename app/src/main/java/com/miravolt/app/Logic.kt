@@ -1462,6 +1462,45 @@ object Logic {
         return guardedCounterDropPct(am - bm, levelDrop, capacityMah)
     }
 
+    /**
+     * Level reconciliation scale (v0.4.40, user screenshot
+     * 2027-01-01: unplugged at 100%, phone at 94%, Used read
+     * 8.4% (585 mAh) — 2.4 points extra). Two witnesses
+     * disagreed and the counter won unchecked: the percent
+     * divisor was the health-estimated capacity (~6975, not
+     * design 7500; 585/7500 is already 7.8%), and the raw
+     * counter drop itself exceeded the displayed level drop
+     * (raw SOC falls faster than the smoothed display level
+     * near 100%, and a period-start counter recorded high
+     * inflates every later delta). The per-segment glitch
+     * guard allows +3% slack per segment, so cumulative
+     * divergence was never checked against the net level
+     * movement the user actually sees.
+     *
+     * When the counter-implied total diverges from the net
+     * level movement by more than max(1.0, 15% of net) and
+     * the net movement is at least 2 points, scale percent
+     * AND mAh by net/counterTotal: the total matches the
+     * level drop, screen on/off keep their counter-derived
+     * share, and %/mAh stay paired on the same capacity
+     * basis. Small movements keep fractional counter
+     * precision (flat level + 75 mAh still reads 1.0%),
+     * because integer level rounding dominates there.
+     * Returns 1f = no reconciliation.
+     */
+    fun levelReconcileScale(
+        counterTotalPct: Float, netLevelDelta: Int
+    ): Float {
+        if (!counterTotalPct.isFinite() || counterTotalPct <= 0f)
+            return 1f
+        if (netLevelDelta < 2) return 1f
+        val net = netLevelDelta.toFloat()
+        val tolerance = max(1.0f, net * 0.15f)
+        if (kotlin.math.abs(counterTotalPct - net) <= tolerance)
+            return 1f
+        return net / counterTotalPct
+    }
+
     fun drainStats(samples: List<Sample>, capacityMah: Int = 0): DrainStats {
         var activeDrop = 0f; var activeHours = 0f
         var idleDrop = 0f; var idleHours = 0f
@@ -1496,6 +1535,16 @@ object Logic {
                 idleDrop += drop
                 idleHours += dt / 3600000f
             }
+        }
+        // v0.4.40: Active/Idle %/h reconcile to the counted
+        // level drop on the same basis as periodStats Used,
+        // so the drain line can never disagree with the
+        // screen-split lines (screenshot: Active 6.1%/h and
+        // Idle 5.9%/h beside a 6% level drop in 1h23m).
+        val reconcile = levelReconcileScale(totalDropPct, totalDrop)
+        if (reconcile != 1f) {
+            activeDrop *= reconcile
+            idleDrop *= reconcile
         }
         fun rate(drop: Float, hours: Float): Float? = when {
             hours >= 0.05f -> drop / hours
@@ -4165,11 +4214,51 @@ object Logic {
             // (v0.4.12; before Used sat on "measuring" forever).
             else -> levelPct
         }
-        val onPct = pct(onMah, onPctLevel, onDroppedPct, onCounterPct)
-        val offPct = pct(offMah, offPctLevel, offDroppedPct, offCounterPct)
-        val unknownPct = pct(
+        var onPct = pct(onMah, onPctLevel, onDroppedPct, onCounterPct)
+        var offPct = pct(offMah, offPctLevel, offDroppedPct, offCounterPct)
+        var unknownPct = pct(
             unknownMah, unknownPctLevel, unknownDroppedPct,
             unknownCounterPct)
+        // v0.4.40 level reconciliation (see levelReconcileScale):
+        // net level movement across the counted segments is
+        // the number the user sees (100 -> 94 = Used 6.0%);
+        // a counter total far from it scales percent and mAh
+        // splits together, keeping their shares and pairing.
+        // The span must include a mixed head/tail segment
+        // (Chowkidar round 1): a missed-unplug period starts
+        // AT the last opposite-side sample so the gap drain
+        // counts in the unknown bucket — spanning own-side
+        // samples only scaled that whole gap away (Used 2.0%
+        // for a 100 -> 90 period). Both-opposite segments are
+        // not counted, so only the single sample beside the
+        // own-side run joins the span on each side.
+        val firstOwnIdx = sorted.indexOfFirst {
+            it.periodSide == charging }
+        val lastOwnIdx = sorted.indexOfLast {
+            it.periodSide == charging }
+        // Gate on the SPAN, not the own-run length (Chowkidar
+        // round 2): a single own sample beside an opposite
+        // one (missed-unplug wake: stored opposite start +
+        // live own sample) still has a counted mixed segment
+        // and a real level span to reconcile against. A lone
+        // own sample alone spans nothing and stays 0.
+        val spanFirst = max(0, firstOwnIdx - 1)
+        val spanLast = min(sorted.size - 1, lastOwnIdx + 1)
+        val netLevelDelta = if (firstOwnIdx >= 0 &&
+            spanLast > spanFirst) {
+            val first = sorted[spanFirst].level
+            val last = sorted[spanLast].level
+            if (charging) last - first else first - last
+        } else 0
+        val rawTotalPct = (onPct ?: 0f) + (offPct ?: 0f) +
+            (unknownPct ?: 0f)
+        val reconcile = if (mahSeen)
+            levelReconcileScale(rawTotalPct, netLevelDelta) else 1f
+        if (reconcile != 1f) {
+            onPct = onPct?.times(reconcile)
+            offPct = offPct?.times(reconcile)
+            unknownPct = unknownPct?.times(reconcile)
+        }
         // mAh must pair with % (v0.4.13): fallback segments
         // already add their level % above, so their
         // level-implied mAh joins the mAh split too — before,
@@ -4185,9 +4274,15 @@ object Logic {
             droppedPct > 0f -> null
             else -> mah
         }
+        // mAh splits scale with the percent splits (v0.4.40)
+        // so Used % and (mAh) stay paired on one basis:
+        // 8.4% (585 mAh) at 100->94 becomes 6.0% (418 mAh).
         val onMahTotal = splitMah(onMah, onDroppedPct)
+            ?.times(reconcile)
         val offMahTotal = splitMah(offMah, offDroppedPct)
+            ?.times(reconcile)
         val unknownMahTotal = splitMah(unknownMah, unknownDroppedPct)
+            ?.times(reconcile)
         return PeriodStats(
             durationMs = duration,
             screenOnMs = onMs, screenOffMs = offMs,
@@ -4591,14 +4686,228 @@ object Logic {
     fun withAlpha(argb: Int, alpha: Int): Int =
         (alpha.coerceIn(0, 255) shl 24) or (argb and 0x00FFFFFF)
 
-    // Glass style (opt-in, default off): accent-tinted gradient background,
-    // semi-transparent cards + light border. No blur (performance); the
-    // translucency levels below keep text/muted >= 4.5:1 over the gradient
-    // for every accent in Light/Dark/AMOLED (unit-tested).
+    // Glass style (opt-in trial, default OFF): premium animated
+    // background + liquid glass (v0.4.39). Large soft accent
+    // blobs drift slowly (14-18s) behind translucent glass
+    // cards/dock with edge shine + inset highlight. Native
+    // radial-gradient softness (no copied code); the alphas
+    // below keep text/muted >= 4.5:1 over the worst blob in
+    // Light/Dark/AMOLED for every accent (unit-tested).
     fun glassGradientTop(bg: Int, accent: Int, dark: Boolean): Int =
-        blendArgb(bg, accent, if (dark) 0.35 else 0.22)
+        blendArgb(bg, accent, if (dark) 0.15 else 0.10)
 
-    fun glassCardAlpha(dark: Boolean): Int = if (dark) 184 else 191 // ~72% / 75%
+    // v0.4.40: alpha lowered from 202/206 — at ~80% opaque the
+    // real backdrop blur behind the tint was invisible and the
+    // user read it as plain transparency with no blur. ~62%
+    // lets the blurred backdrop show (lockscreen-card look)
+    // while text/muted stay >= 4.5:1 over the worst blob and
+    // text stays >= 4.5:1 even over a pure white/black blurred
+    // backdrop (unit-tested both ways).
+    fun glassCardAlpha(dark: Boolean): Int = if (dark) 178 else 162
+
+    /** Sheet fill alpha when real window blur is behind it. */
+    fun glassSheetAlpha(dark: Boolean): Int = if (dark) 188 else 200
+
+    /** Sheet fill alpha when no blur is available (API <31 or
+     *  cross-window blur disabled): near-opaque, readable. */
+    fun glassSheetFallbackAlpha(): Int = 242
+
+    /** Backdrop blur strength (Gaussian sigma, dp): lockscreen
+     *  notification-card strength — shapes show, text behind
+     *  is unreadable. */
+    fun glassBlurSigmaDp(): Float = 20f
+
+    /** Sheet window blur radius (dp, system cross-window). */
+    fun glassSheetBlurRadiusDp(): Int = 28
+
+    /** Backdrop capture downscale: capture+blur at 1/4 size,
+     *  bilinear upscale adds softness; keeps scroll capture
+     *  cheap enough for every frame on a flagship and
+     *  throttled adaptively on slower phones. */
+    fun glassBlurDownscale(): Int = 4
+
+    /** Saturation lift applied to the blurred backdrop slice
+     *  (liquid-glass saturate feel). */
+    fun glassBlurSaturation(): Float = 1.3f
+
+    /** Blob count and slow premium drift periods (14-18s). */
+    const val GLASS_BLOB_COUNT = 4
+    fun glassBlobPeriodMs(index: Int): Long = when (index.mod(4)) {
+        0 -> 14_000L; 1 -> 16_000L; 2 -> 18_000L; else -> 15_000L
+    }
+
+    /** Blob centre as width/height fractions at [elapsedMs]:
+     *  smooth sine paths, never jumping, always on screen. */
+    fun glassBlobCenter(
+        index: Int, elapsedMs: Long
+    ): Pair<Float, Float> {
+        val bases = arrayOf(
+            0.16f to 0.14f, 0.86f to 0.30f,
+            0.22f to 0.80f, 0.84f to 0.90f
+        )
+        val amps = arrayOf(
+            0.085f to 0.06f, 0.075f to 0.08f,
+            0.09f to 0.055f, 0.07f to 0.06f
+        )
+        val i = index.mod(4)
+        val t = elapsedMs.toDouble() / glassBlobPeriodMs(i) *
+            2.0 * Math.PI
+        val phase = i * 1.7
+        val x = bases[i].first +
+            (kotlin.math.sin(t + phase) * amps[i].first).toFloat()
+        val y = bases[i].second +
+            (kotlin.math.cos(t * 0.83 + phase) * amps[i].second)
+                .toFloat()
+        return x.coerceIn(-0.05f, 1.05f) to y.coerceIn(-0.05f, 1.05f)
+    }
+
+    /** Blob radius as a fraction of the smaller screen side. */
+    fun glassBlobRadiusFraction(index: Int): Float =
+        floatArrayOf(0.62f, 0.52f, 0.68f, 0.48f)[index.mod(4)]
+
+    /** Blob colour: accent hue shifted per blob, saturation
+     *  lifted (liquid-glass saturate feel), value softened in
+     *  light theme so text on the background stays readable. */
+    fun glassBlobColor(accent: Int, index: Int, dark: Boolean): Int {
+        val hsv = argbToHsv(accent)
+        val shift = floatArrayOf(-26f, 0f, 30f, 56f)[index.mod(4)]
+        // Pastel in light, deep in dark: premium colour that
+        // can never push text/muted under 4.5:1 (tested with
+        // extreme custom accents too).
+        val sat: Float
+        val value: Float
+        if (dark) {
+            sat = (hsv[1] * 1.1f + 0.08f).coerceIn(0.3f, 0.8f)
+            value = (hsv[2] * 0.6f).coerceIn(0.28f, 0.45f)
+        } else {
+            sat = (hsv[1] * 0.5f).coerceIn(0.14f, 0.38f)
+            value = hsv[2].coerceAtLeast(0.94f)
+        }
+        return hsvToArgb(hsv[0] + shift, sat, value)
+    }
+
+    /** Peak blob alpha at its centre (radial falloff to 0). */
+    fun glassBlobAlpha(dark: Boolean): Int = if (dark) 64 else 52
+
+    /** Muted text strengthened toward text in glass mode, so
+     *  group titles/subtitles on the animated background keep
+     *  >= 4.5:1 even over stacked blobs (unit-tested). */
+    fun glassMuted(muted: Int, text: Int): Int =
+        blendArgb(muted, text, 0.55)
+
+    /** Every background the animated glass can paint under
+     *  text: gradient top, each single blob at peak, and all
+     *  four stacked (geometric worst case). */
+    fun glassBackgrounds(bg: Int, accent: Int, dark: Boolean): List<Int> {
+        // The painted gradient runs gradientTop (top) to plain
+        // bg (bottom, where the dock sits): cover BOTH bases.
+        val out = mutableListOf<Int>()
+        for (base in listOf(glassGradientTop(bg, accent, dark), bg)) {
+            out.add(base)
+            for (i in 0 until GLASS_BLOB_COUNT) out.add(effectiveOver(
+                glassBlobColor(accent, i, dark), glassBlobAlpha(dark),
+                base))
+            var stack = base
+            for (i in 0 until GLASS_BLOB_COUNT) stack = effectiveOver(
+                glassBlobColor(accent, i, dark), glassBlobAlpha(dark),
+                stack)
+            out.add(stack)
+        }
+        return out
+    }
+
+    /** Accent text that stays >= 4.5:1 on EVERY glass
+     *  background (group titles paint over gradient+blobs,
+     *  not plain bg). Blends toward white/black in steps;
+     *  falls back to [fallback] (proven readable). */
+    fun accentTextOnGlass(
+        accent: Int, bg: Int, dark: Boolean, fallback: Int
+    ): Int {
+        val backgrounds = glassBackgrounds(bg, accent, dark)
+        val target = if (dark) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+        for (step in 0..20) {
+            val c = blendArgb(accent, target, step * 0.05)
+            if (backgrounds.all { contrastRatio(c, it) >= 4.5 })
+                return c
+        }
+        return fallback
+    }
+
+    /** Accent text on a glass surface (card/dock/sheet) over
+     *  every animated background, incl. the top-light fill. */
+    fun accentTextOnGlassSurface(
+        accent: Int, surface: Int, bg: Int, dark: Boolean,
+        fallback: Int
+    ): Int {
+        val fill = glassFillColor(surface, accent, dark)
+        val fillTop = blendArgb(fill, 0xFFFFFFFF.toInt(),
+            if (dark) 0.04 else 0.35)
+        val backgrounds = glassBackgrounds(bg, accent, dark)
+            .flatMap { back ->
+                listOf(
+                    effectiveOver(fill, glassCardAlpha(dark), back),
+                    effectiveOver(fillTop, glassCardAlpha(dark), back)
+                )
+            }
+        val target = if (dark) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+        for (step in 0..20) {
+            val c = blendArgb(accent, target, step * 0.05)
+            if (backgrounds.all { contrastRatio(c, it) >= 4.5 })
+                return c
+        }
+        return fallback
+    }
+
+    /** Accent guaranteed >= 4.5:1 on BOTH the animated glass
+     *  backgrounds and a glass surface over them (dock dash
+     *  sits above the dock, over the page background). */
+    fun accentTextOnGlassAll(
+        accent: Int, bg: Int, surface: Int, dark: Boolean,
+        fallback: Int
+    ): Int {
+        val fill = glassFillColor(surface, accent, dark)
+        val fillTop = blendArgb(fill, 0xFFFFFFFF.toInt(),
+            if (dark) 0.04 else 0.35)
+        val backgrounds = glassBackgrounds(bg, accent, dark)
+            .flatMap { back ->
+                listOf(back,
+                    effectiveOver(fill, glassCardAlpha(dark), back),
+                    effectiveOver(fillTop, glassCardAlpha(dark), back))
+            }
+        val target = if (dark) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
+        for (step in 0..20) {
+            val c = blendArgb(accent, target, step * 0.05)
+            if (backgrounds.all { contrastRatio(c, it) >= 4.5 })
+                return c
+        }
+        return fallback
+    }
+
+    /** Pill-toast icon glyph + disc pair: disc is tinted from
+     *  the BASE colour and the glyph guaranteed against that
+     *  exact disc (tinting from the adjusted glyph breaks it). */
+    fun pillIconColors(
+        base: Int, card: Int, dark: Boolean, fallback: Int
+    ): Pair<Int, Int> {
+        val disc = chipTint(base, card, dark)
+        return accentTextOn(base, disc, fallback) to disc
+    }
+
+    /** Glass fill: base colour tinted toward the accent.
+     *  Dark fill is kept near-neutral and deepened (v0.4.40):
+     *  a bright accent (lime/white) saturated into the fill
+     *  at the new lower alpha pushed white text under 4.5:1
+     *  over a bright blurred backdrop; the accent colour
+     *  now comes from the saturated blurred slice itself. */
+    fun glassFillColor(base: Int, accent: Int, dark: Boolean): Int =
+        if (dark) blendArgb(
+            blendArgb(base, accent, 0.05), 0xFF000000.toInt(), 0.25)
+        else blendArgb(base, accent, 0.06)
+
+    /** Edge shine / inset highlight alphas (white). */
+    fun glassEdgeAlpha(dark: Boolean): Int = if (dark) 110 else 180
+    fun glassHighlightAlpha(dark: Boolean): Int =
+        if (dark) 52 else 110
 
     /** Effective colour of a translucent card colour over a background. */
     fun effectiveOver(cardArgb: Int, alpha: Int, bg: Int): Int =
@@ -5166,6 +5475,58 @@ object Logic {
     fun dockDurationMs(intensity: Int, motionOn: Boolean): Long =
         if (!motionOn) 0L else when (intensity.coerceIn(0, 2)) {
             0 -> 160L; 2 -> 380L; else -> 270L
+        }
+
+    // ---- v0.4.39 save animation (pure, unit-tested) ----
+
+    /** Morph save button phases. SUCCESS is reachable only from
+     *  WORKING with a real success result; destructive work ends
+     *  in DESTRUCTIVE_DONE, never the green SUCCESS tick. */
+    enum class SaveAnimPhase { IDLE, WORKING, SUCCESS, ERROR, DESTRUCTIVE_DONE }
+
+    /** Next phase for a finished job. [realSuccess] must be the
+     *  actual result of the work (file written, value stored,
+     *  chooser launched) — a tap alone never yields SUCCESS. */
+    fun saveAnimResultPhase(
+        realSuccess: Boolean, destructive: Boolean
+    ): SaveAnimPhase = when {
+        !realSuccess -> SaveAnimPhase.ERROR
+        destructive -> SaveAnimPhase.DESTRUCTIVE_DONE
+        else -> SaveAnimPhase.SUCCESS
+    }
+
+    /** Green tick only for a real, non-destructive success. */
+    fun saveAnimShowsGreenTick(phase: SaveAnimPhase): Boolean =
+        phase == SaveAnimPhase.SUCCESS
+
+    /** Taps are accepted only while idle (double-tap guard). */
+    fun saveAnimAcceptsTap(phase: SaveAnimPhase): Boolean =
+        phase == SaveAnimPhase.IDLE
+
+    /** Shrink-to-circle duration. Motion off or a zero system
+     *  animator scale = instant (0), never a stuck half-state. */
+    fun saveAnimMorphMs(
+        intensity: Int, motionOn: Boolean, animatorScale: Float
+    ): Long = if (!motionOn || animatorScale == 0f) 0L
+        else when (intensity.coerceIn(0, 2)) {
+            0 -> 260L; 2 -> 460L; else -> 360L
+        }
+
+    /** How long the tick/X circle holds before the sheet closes
+     *  or the button returns to idle. Instant mode holds 0. */
+    fun saveAnimHoldMs(
+        intensity: Int, motionOn: Boolean, animatorScale: Float
+    ): Long = if (!motionOn || animatorScale == 0f) 0L
+        else when (intensity.coerceIn(0, 2)) {
+            0 -> 420L; 2 -> 700L; else -> 560L
+        }
+
+    /** Pill toast slide/fade duration; instant mode = 0. */
+    fun pillToastAnimMs(
+        intensity: Int, motionOn: Boolean, animatorScale: Float
+    ): Long = if (!motionOn || animatorScale == 0f) 0L
+        else when (intensity.coerceIn(0, 2)) {
+            0 -> 180L; 2 -> 320L; else -> 250L
         }
 
     /**

@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.text.SimpleDateFormat
@@ -20,6 +21,7 @@ import kotlin.math.abs
  */
 class ChargingActivity : Activity() {
 
+    private var glassBg: AnimatedGlassBackground? = null
     private lateinit var clock: TextView
     private lateinit var level: TextView
     private lateinit var detail: TextView
@@ -64,7 +66,8 @@ class ChargingActivity : Activity() {
         }
         clock = Ui.text(this, "--:--", 56f, pal.text, bold = true,
             gravity = Gravity.CENTER)
-        level = Ui.text(this, "--%", 72f, pal.accent, bold = true,
+        level = Ui.text(this, "--%", 72f, Ui.accentText(pal, pal.bg),
+            bold = true,
             gravity = Gravity.CENTER)
         detail = Ui.text(this, "", 16f, pal.muted, gravity = Gravity.CENTER)
         root.addView(clock)
@@ -77,17 +80,30 @@ class ChargingActivity : Activity() {
                 dp(24), dp(24))
             insets
         }
-        setContentView(root)
+        if (pal.glass) {
+            val frame = FrameLayout(this).apply {
+                setBackgroundColor(pal.bg)
+            }
+            val bg = AnimatedGlassBackground(this, pal)
+            frame.addView(bg, FrameLayout.LayoutParams(-1, -1))
+            glassBg = bg
+            root.setBackgroundColor(
+                android.graphics.Color.TRANSPARENT)
+            frame.addView(root, FrameLayout.LayoutParams(-1, -1))
+            setContentView(frame)
+        } else setContentView(root)
         root.requestApplyInsets()
     }
 
     override fun onResume() {
         super.onResume()
+        glassBg?.start()
         handler.removeCallbacks(tick)
         handler.post(tick)
     }
 
     override fun onPause() {
+        glassBg?.stop()
         handler.removeCallbacks(tick)
         super.onPause()
     }

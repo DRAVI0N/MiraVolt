@@ -1,5 +1,95 @@
 # MiraVolt changelog
 
+## v0.4.40 (2027-01-01) — Real backdrop blur + Used % fix
+versionCode 52. No internet permission, no new permissions.
+Every existing option, setting, info row and history kept.
+374 unit tests pass (10 new V0440 blur/Used tests).
+Own-key signed release APK.
+Not phone-tested yet.
+
+- Glass style now has REAL backdrop blur (user: transparent
+  but no blur anywhere; wants lockscreen-card blur). The
+  backdrop behind glass surfaces (animated background +
+  scrolling content) is captured at 1/4 resolution and
+  box-blurred at ~20dp sigma; cards, header, dock, app
+  tiles, Service card and the pill toast each draw their
+  own clipped slice of that blurred backdrop under the
+  tint, so text scrolling behind the dock/header is blurred
+  and unreadable, and the blur moves with the scroll.
+  Sheets use the system cross-window blur (Android 12+)
+  behind the sheet window; where the device has that
+  disabled, sheets fall back to near-opaque instead of
+  fake blur. Tint alpha lowered so the blur shows; text
+  contrast stays >= 4.5:1 over the worst blob and over a
+  pure white/black blurred backdrop. Motion OFF keeps a
+  static blur; Glass OFF is the previous opaque look.
+  Behind cards there is only the soft animated background,
+  so card blur reads as frosted colour — the sharp-text
+  blur shows on header, dock and sheets.
+- Used % fix (user: unplugged at 100%, phone at 94%, Used
+  read 8.4% (585 mAh) in 1h23m). Root cause: percent was
+  counter mAh divided by the health-estimated capacity
+  (~6975, not design 7500) and the raw counter drop itself
+  exceeded the displayed level drop, with no check against
+  the net level movement. Now when the counter total
+  diverges from the net level movement by more than
+  max(1 point, 15%), percent and mAh splits scale together
+  so Used matches the level drop (8.4% (585 mAh) at
+  100->94 becomes 6.0% (418 mAh)), screen on/off keep
+  their share, and Active/Idle %/h use the same basis.
+  Small drops keep fractional counter precision; charging
+  periods mirror the same rule.
+
+## v0.4.39 (2027-01-01) — Save animation everywhere
+versionCode 51. No internet permission, no new permissions.
+Every existing option, setting, info row and history kept.
+363 unit tests pass (12 new V0439 save-animation/glass tests).
+Testkey build in output/; own-key signing pending.
+Not phone-tested yet.
+
+- One shared component (`SaveAnim.kt`): MorphSaveButton +
+  PillToast, used at every save/confirm place. Sheet option
+  select moves an accent border + tick and changes the Save
+  button text ("Save <option>"); the Save pill shrinks to a
+  circle with progress, shows a green tick only after the
+  real work succeeds, a red X on error, and red (never
+  green) for destructive work (delete log, reset stats,
+  cancel test, clear date). Then a pill toast
+  ("<thing> saved \u2022 View") replaces every system Toast.
+- Covered: all option sheets (Theme, Animation intensity,
+  notification icon/refresh/appearance, Alerts thresholds,
+  quiet hours, alert volume, die-by warning, session mode,
+  phone brand, charger compare A/B, streak target), design
+  capacity, custom colour Apply/Copy, wake-up clock, battery
+  replaced date, rename charger, log filter Apply, reset
+  stats, delete log, backup export/import, CSV/PDF export,
+  share report/passport/log, copy diagnostics/passport/log/
+  colour, calibration and voltage records, Hz test
+  start/stop-save/cancel, Shizuku grant, setup Done, info
+  sheets. Small toggles, accent swatches and segmented
+  controls stay instant (border/pill toast only).
+- Truthful results: SAF picker cancel returns the button to
+  idle with no tick and no "saved" claim; export/import tick
+  only after the real file write/restore; share tick means
+  "ready to share", never "saved"; validation errors shake
+  the button, keep the sheet open and show a red pill.
+  Double-tap is ignored while busy; pending SAF/share state
+  survives rotation and the result lands as a pill toast.
+- Motion OFF or system animator scale 0 = instant, no stuck
+  half-state. Accent/theme matched in Light/Dark/AMOLED,
+  48dp+ targets, English UI.
+- Premium animated background + liquid glass (Glass trial
+  ON only, default OFF): four large soft accent blobs drift
+  on slow 14-18s paths behind liquid-glass cards and dock
+  (saturated translucent fill, edge shine, inset highlight)
+  in Light/Dark/AMOLED, also on the charging screen.
+  Motion OFF / animator scale 0 = static frame; animation
+  stops when paused, detached or the window is hidden, so
+  screen-off/background costs nothing. Text and muted
+  contrast stay >= 4.5:1 over the worst blob for every
+  accent, including extreme custom colours (unit-tested).
+  Native radial-gradient rendering, no copied code.
+
 ## v0.4.38 (2026-12-31) — Notification never silently stale
 versionCode 50. No internet permission, no new permissions.
 Every existing option, setting, info row and history kept.

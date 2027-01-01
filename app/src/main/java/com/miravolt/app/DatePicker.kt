@@ -36,7 +36,7 @@ object DatePicker {
             if (after(today)) timeInMillis = today.timeInMillis
         }
         val minYear = 2000
-        val accentText = Logic.accentTextOn(pal.accent, pal.card, pal.text)
+        val accentText = Ui.accentText(pal, pal.card)
 
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
@@ -119,12 +119,44 @@ object DatePicker {
         })
         refresh()
 
-        val builder = AlertDialog.Builder(ctx)
-            .setView(root)
-            .setPositiveButton("OK") { _, _ -> onPick(cal.timeInMillis) }
-            .setNegativeButton("Cancel", null)
-        if (showClear) builder.setNeutralButton("Clear") { _, _ -> onClear() }
-        val dialog = builder.create()
+        // Save animation (v0.4.39): shared morph button;
+        // Clear is destructive red, never the green tick.
+        lateinit var dialog: AlertDialog
+        val saveBtn = MorphSaveButton(ctx, pal, "Save date")
+        saveBtn.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, ctx.dp(52))
+            .apply { topMargin = ctx.dp(14) }
+        saveBtn.onTap = tap@{
+            if (!saveBtn.beginWorking()) return@tap
+            try {
+                onPick(cal.timeInMillis)
+                saveBtn.finish(true) { dialog.dismiss() }
+            } catch (_: Exception) {
+                saveBtn.finish(false)
+            }
+        }
+        root.addView(saveBtn)
+        if (showClear) {
+            val clearBtn = MorphSaveButton(
+                ctx, pal, "Clear date", destructive = true)
+            clearBtn.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, ctx.dp(52))
+                .apply { topMargin = ctx.dp(10) }
+            clearBtn.onTap = tap@{
+                if (!clearBtn.beginWorking()) return@tap
+                try {
+                    onClear()
+                    clearBtn.finish(true, destructive = true) {
+                        dialog.dismiss()
+                    }
+                } catch (_: Exception) {
+                    clearBtn.finish(false, destructive = true)
+                }
+            }
+            root.addView(clearBtn)
+        }
+        root.addView(morphCancelText(ctx, pal) { dialog.dismiss() })
+        dialog = AlertDialog.Builder(ctx).setView(root).create()
         dialog.setOnShowListener { Ui.styleDialog(dialog, pal) }
         dialog.show()
     }

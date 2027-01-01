@@ -27,7 +27,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -51,6 +50,23 @@ class MainActivity : Activity() {
     private var diagLogLoading = false
     // Settings subpage (v0.4.1): null = category list, else category name.
     private var settingsCategory: String? = null
+    // Save animation (v0.4.39): SAF/share work finishes after a
+    // system sheet; keep the morph button + skip the onResume
+    // rebuild once so the tick/X is actually seen. The pending
+    // request survives rotation (savedInstanceState); the real
+    // result then drives the pill toast on the new screen.
+    private var pendingSafButton: MorphSaveButton? = null
+    private var pendingSafRequest = 0
+    private var pendingReturnButton: MorphSaveButton? = null
+    private var pendingReturnMsg: String? = null
+    private var skipResumeRebuild = false
+    // Liquid glass animated background (Glass trial only);
+    // stopped in onPause so background/screen-off costs 0.
+    private var glassBg: AnimatedGlassBackground? = null
+    // Real backdrop blur engine (v0.4.40, Glass trial only):
+    // captures + blurs background/content behind glass
+    // surfaces. Rebuilt per screen, detached on rebuild.
+    private var glassEngine: GlassBackdropEngine? = null
     private var heatMonthOffset = 0 // 0 = this month, -1 = last month
     private var compareChargerA: String? = null
     private var compareChargerB: String? = null
@@ -73,6 +89,8 @@ class MainActivity : Activity() {
                     show(screen, keepScroll = true)
                 } else {
                     for (update in liveUpdaters.toList()) update(snap)
+                    // Live numbers changed behind header/dock.
+                    glassEngine?.requestCapture(urgent = true)
                 }
             }
             liveHandler.postDelayed(this, 3000)
@@ -102,7 +120,7 @@ class MainActivity : Activity() {
         parent: LinearLayout, initial: String, sizeSp: Float,
         update: (Snapshot) -> String
     ) {
-        val view = Ui.text(this, initial, sizeSp, Logic.accentTextOn(pal.accent, pal.card, pal.text), bold = true)
+        val view = Ui.text(this, initial, sizeSp, Ui.accentText(pal, pal.card), bold = true)
         parent.addView(view)
         liveUpdaters.add { snap -> view.text = update(snap) }
     }
@@ -211,6 +229,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         pal = Theme.palette(this)
         settingsCategory = savedInstanceState?.getString("settings_category")
+        pendingSafRequest =
+            savedInstanceState?.getInt("pending_saf_request") ?: 0
         // History/sessions/chargers load on the IO thread (v0.3.7);
         // first frame may show empty numbers, then this rebuilds with
         // the real ones. No 20k-row JSON parse on the main thread.
@@ -236,6 +256,7 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString("settings_category", settingsCategory)
+        outState.putInt("pending_saf_request", pendingSafRequest)
     }
 
     override fun onResume() {
@@ -243,13 +264,33 @@ class MainActivity : Activity() {
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         Store.clearBootBlocked(this)
         Engine.ensureService(this)
-        show(screen, keepScroll = true)
+        glassBg?.start()
+        if (skipResumeRebuild) {
+            // Returning from SAF/share sheet: the morph button
+            // must stay on screen to show its tick/X; the
+            // finish callback rebuilds after the hold.
+            skipResumeRebuild = false
+            val btn = pendingReturnButton
+            val msg = pendingReturnMsg
+            pendingReturnButton = null; pendingReturnMsg = null
+            if (btn != null && msg != null) {
+                btn.finish(true) {
+                    if (!isFinishing) {
+                        toast(msg, PillKind.SUCCESS, "View") {
+                            show(screen, keepScroll = true)
+                        }
+                        show(screen, keepScroll = true)
+                    }
+                }
+            }
+        } else show(screen, keepScroll = true)
         liveHandler.removeCallbacks(liveTick)
         liveHandler.postDelayed(liveTick, 3000)
         armInactivityTimer()
     }
 
     override fun onPause() {
+        glassBg?.stop()
         liveHandler.removeCallbacks(liveTick)
         inactivityHandler.removeCallbacks(inactivityClose)
         try {
@@ -295,8 +336,22 @@ class MainActivity : Activity() {
         val root = FrameLayout(this)
         root.clipChildren = false
         root.clipToPadding = false
-        if (pal.glass) root.background = Ui.glassBackground(this, pal)
-        else root.setBackgroundColor(pal.bg)
+        root.setBackgroundColor(pal.bg)
+        glassBg?.stop(); glassBg = null
+        glassEngine?.detach(); glassEngine = null
+        if (pal.glass) {
+            // Premium animated blobs behind everything; glass
+            // cards/dock float over them. Default OFF = plain.
+            val bg = AnimatedGlassBackground(this, pal)
+            bg.importantForAccessibility =
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            // Blob drift re-blurs lazily (~4fps capture).
+            bg.onFrame = {
+                glassEngine?.requestCapture(urgent = false)
+            }
+            root.addView(bg, FrameLayout.LayoutParams(-1, -1))
+            glassBg = bg
+        }
 
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -326,6 +381,17 @@ class MainActivity : Activity() {
         scrollView = sv
         root.addView(sv, FrameLayout.LayoutParams(-1, -1))
         if (scrollY > 0) sv.post { sv.scrollTo(0, scrollY) }
+        if (pal.glass) {
+            // Real backdrop blur (v0.4.40): capture sources are
+            // the blob background + scrolling content only —
+            // header/dock are added after and never captured,
+            // so they blur the content passing behind them.
+            val sources = listOfNotNull<View>(glassBg, sv)
+            val engine = GlassBackdropEngine(
+                root, sources, pal.bg, bgSource = glassBg)
+            glassEngine = engine
+            GlassBackdrop.activeEngine = engine
+        }
 
         // Floating rounded header.
         val header = LinearLayout(this).apply {
@@ -466,6 +532,9 @@ class MainActivity : Activity() {
                 .start()
         }
         sv.setOnScrollChangeListener { _, _, y, _, _ ->
+            // Backdrop under header/dock changed: re-blur
+            // (adaptive throttle inside the engine).
+            glassEngine?.requestCapture(urgent = true)
             val dy = y - lastScrollYPx
             lastScrollYPx = y
             if (dy != 0) {
@@ -580,10 +649,7 @@ class MainActivity : Activity() {
             tab.addView(ImageView(this).apply {
                 setImageResource(label.first)
                 setColorFilter(
-                    if (selected) Logic.dockSelectedColor(
-                        pal.accent,
-                        Logic.accentTextOn(pal.accent, pal.dock, pal.text),
-                        pal.dark)
+                    if (selected) Ui.dockSelected(pal)
                     else pal.muted
                 )
                 layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
@@ -592,10 +658,7 @@ class MainActivity : Activity() {
             tab.addView(
                 Ui.text(
                     this, label.second, 10f,
-                    if (selected) Logic.dockSelectedColor(
-                        pal.accent,
-                        Logic.accentTextOn(pal.accent, pal.dock, pal.text),
-                        pal.dark)
+                    if (selected) Ui.dockSelected(pal)
                     else pal.muted,
                     bold = selected, gravity = Gravity.CENTER
                 ).apply {
@@ -722,6 +785,9 @@ class MainActivity : Activity() {
             content.animate().alpha(1f).translationY(0f)
                 .setDuration(pageDur + 30)
                 .setInterpolator(android.view.animation.DecelerateInterpolator(1.4f))
+                .withEndAction {
+                    glassEngine?.requestCapture(urgent = true)
+                }
                 .start()
         }
     }
@@ -734,21 +800,80 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun actionButton(label: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = 15f
-            typeface = Fonts.body(this@MainActivity, true)
-            setTextColor(pal.onAccent)
-            background = Ui.rippleCard(this@MainActivity, pal.accent, 999f)
-            stateListAnimator = null
-            minimumHeight = dp(52)
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+    /**
+     * Primary action pill (v0.4.39): the shared morph save
+     * button. Save/export/share handlers run through
+     * [runSave]/[runSaveAsync] so the pill shrinks to a circle
+     * and the tick shows only on real success; plain
+     * navigation handlers just navigate (no fake tick).
+     */
+    private fun actionButton(
+        label: String, destructive: Boolean = false,
+        onClick: (MorphSaveButton) -> Unit
+    ): MorphSaveButton =
+        MorphSaveButton(this, pal, label, destructive).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply {
                 bottomMargin = dp(10)
             }
-            setOnClickListener { onClick() }
+            onTap = { onClick(this) }
         }
+
+    /** Run synchronous real work with the morph animation:
+     *  shrink -> work -> green tick (real success only) or
+     *  red X -> pill toast. [after] runs after the hold. */
+    private fun MorphSaveButton.runSave(
+        successMsg: String? = null,
+        errorMsg: String? = null,
+        destructive: Boolean = this.destructive,
+        after: ((Boolean) -> Unit)? = null,
+        work: () -> Boolean
+    ) {
+        if (!beginWorking()) return
+        val ok = try { work() } catch (_: Exception) { false }
+        finish(ok, destructive) {
+            if (isFinishing) return@finish
+            after?.invoke(ok)
+            if (ok && successMsg != null) toast(
+                successMsg,
+                if (destructive) PillKind.DESTRUCTIVE
+                else PillKind.SUCCESS,
+                if (destructive) null else "View"
+            ) { show(screen, keepScroll = true) }
+            if (!ok && errorMsg != null)
+                toast(errorMsg, PillKind.ERROR)
+        }
+    }
+
+    /** Async variant: [start] launches work; its callback
+     *  reports the real result to [done]. */
+    private fun MorphSaveButton.runSaveAsync(
+        successMsg: String? = null,
+        errorMsg: String? = null,
+        destructive: Boolean = this.destructive,
+        after: ((Boolean) -> Unit)? = null,
+        start: (done: (Boolean) -> Unit) -> Unit
+    ) {
+        if (!beginWorking()) return
+        var settled = false
+        start { ok ->
+            if (settled) return@start
+            settled = true
+            runOnUiThread {
+                finish(ok, destructive) {
+                    if (isFinishing) return@finish
+                    after?.invoke(ok)
+                    if (ok && successMsg != null) toast(
+                        successMsg,
+                        if (destructive) PillKind.DESTRUCTIVE
+                        else PillKind.SUCCESS,
+                        if (destructive) null else "View"
+                    ) { show(screen, keepScroll = true) }
+                    if (!ok && errorMsg != null)
+                        toast(errorMsg, PillKind.ERROR)
+                }
+            }
+        }
+    }
 
     /** Share a plain-text battery report via the Android share sheet. */
     private fun reportTextNow(): String {
@@ -785,21 +910,129 @@ class MainActivity : Activity() {
         return base + extra
     }
 
-    private fun shareReport() {
-        val text = reportTextNow()
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "MiraVolt battery report")
-            putExtra(Intent.EXTRA_TEXT, text)
+    /** Launch the share chooser; true only if it really
+     *  opened. Never claims the report was "saved". */
+    private fun shareReport(btn: MorphSaveButton? = null): Boolean {
+        return try {
+            val text = reportTextNow()
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "MiraVolt battery report")
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            if (btn != null && btn.beginWorking()) {
+                pendingReturnButton = btn
+                pendingReturnMsg = "Report ready to share"
+                skipResumeRebuild = true
+            }
+            startActivity(
+                Intent.createChooser(intent, "Share battery report"))
+            true
+        } catch (_: Exception) {
+            pendingReturnButton = null; pendingReturnMsg = null
+            skipResumeRebuild = false
+            btn?.finish(false) {
+                toast("No app available to share the report",
+                    PillKind.ERROR)
+            } ?: toast("No app available to share the report",
+                PillKind.ERROR)
+            false
         }
-        startActivity(Intent.createChooser(intent, "Share battery report"))
     }
 
-    /** Show a dialog rounded + themed (no square default Android dialog). */
-    private fun AlertDialog.Builder.showStyled(): AlertDialog =
-        create().also { d -> d.setOnShowListener { Ui.styleDialog(d, pal) }; d.show() }
+    /** Pill toast (v0.4.39) replacing every system Toast. */
+    private fun toast(
+        msg: String, kind: PillKind = PillKind.INFO,
+        actionLabel: String? = null, onAction: (() -> Unit)? = null
+    ) {
+        if (isFinishing) return
+        PillToast.show(this, Theme.palette(this), msg, kind,
+            actionLabel, onAction)
+    }
 
-    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    /**
+     * Shared confirm sheet (v0.4.39): title + message + morph
+     * save button + Cancel, sheet slides up (Ui.styleDialog).
+     * [work] returns the REAL result; tick only on success,
+     * destructive work is red and never green.
+     */
+    private fun confirmSheet(
+        title: String, message: String, positiveLabel: String,
+        destructive: Boolean = false,
+        successMsg: String? = null, errorMsg: String? = null,
+        after: (() -> Unit)? = null,
+        work: () -> Boolean
+    ) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), dp(14))
+        }
+        box.addView(Ui.text(this, title, 20f, pal.text, bold = true))
+        if (message.isNotEmpty()) box.addView(
+            Ui.text(this, message, 15f, pal.muted).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = dp(8)
+                }
+            })
+        box.addView(Ui.spacer(this, 18))
+        lateinit var dialog: AlertDialog
+        val btn = MorphSaveButton(this, pal, positiveLabel, destructive)
+        btn.layoutParams = LinearLayout.LayoutParams(-1, dp(52))
+        btn.onTap = {
+            btn.runSave(successMsg, errorMsg, destructive,
+                after = { ok ->
+                    if (ok) dialog.dismiss()
+                    after?.invoke()
+                }) { work() }
+        }
+        box.addView(btn)
+        box.addView(cancelText { dialog.dismiss() })
+        dialog = AlertDialog.Builder(this).setView(box).create()
+        dialog.setOnShowListener { Ui.styleDialog(dialog, pal) }
+        dialog.show()
+    }
+
+    /** Info sheet: OK morphs to a tick, then closes. No
+     *  "saved" claim — nothing was saved. */
+    private fun infoSheet(title: String, message: String) {
+        confirmSheet(title, message, "OK") { true }
+    }
+
+    private fun cancelText(onCancel: () -> Unit): TextView =
+        morphCancelText(this, pal, onCancel)
+
+    /** Sheet with custom content + morph save button + Cancel.
+     *  [onTap] receives the button and dialog; validation
+     *  failures shake the button and keep the sheet open. */
+    private fun sheetWithMorph(
+        title: String, message: String, extra: View?,
+        positiveLabel: String, destructive: Boolean = false,
+        onTap: (MorphSaveButton, AlertDialog) -> Unit
+    ) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), dp(14))
+        }
+        if (title.isNotEmpty())
+            box.addView(Ui.text(this, title, 20f, pal.text, bold = true))
+        if (message.isNotEmpty()) box.addView(
+            Ui.text(this, message, 15f, pal.muted).apply {
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                    topMargin = dp(8)
+                }
+            })
+        if (extra != null) box.addView(extra)
+        box.addView(Ui.spacer(this, 14))
+        lateinit var dialog: AlertDialog
+        val btn = MorphSaveButton(this, pal, positiveLabel, destructive)
+        btn.layoutParams = LinearLayout.LayoutParams(-1, dp(52))
+        btn.onTap = { onTap(btn, dialog) }
+        box.addView(btn)
+        box.addView(cancelText { dialog.dismiss() })
+        dialog = AlertDialog.Builder(this).setView(box).create()
+        dialog.setOnShowListener { Ui.styleDialog(dialog, pal) }
+        dialog.show()
+    }
 
     /** Real installed version, never a stale hardcoded string. */
     private fun appVersionLabel(): String = try {
@@ -865,7 +1098,7 @@ class MainActivity : Activity() {
                     Uri.parse("package:$packageName")
                 ))
             } catch (_: Exception) {
-                toast("Could not open settings")
+                toast("Could not open settings", PillKind.ERROR)
             }
         }
     }
@@ -909,11 +1142,14 @@ class MainActivity : Activity() {
         card.addView(actionButton("Allow exact alarm") {
             openExactAlarmSettings()
         })
-        card.addView(actionButton("Remind me tomorrow") {
-            Store.snoozeExactAlarmBanner(this,
-                System.currentTimeMillis() +
-                    Logic.EXACT_ALARM_SNOOZE_MS)
-            show(Screen.HOME, keepScroll = true)
+        card.addView(actionButton("Remind me tomorrow") { btn ->
+            btn.runSave("Reminder set for tomorrow",
+                after = { show(Screen.HOME, keepScroll = true) }) {
+                Store.snoozeExactAlarmBanner(this,
+                    System.currentTimeMillis() +
+                        Logic.EXACT_ALARM_SNOOZE_MS)
+                true
+            }
         })
         content.addView(card)
     }
@@ -1282,7 +1518,7 @@ class MainActivity : Activity() {
         } else {
             val health = Logic.healthPercent(estimated, design)
             card.addView(Ui.text(this, "%.0f%%".format(health),
-                34f, Logic.accentTextOn(pal.accent, pal.card, pal.text),
+                34f, Ui.accentText(pal, pal.card),
                 bold = true))
             Logic.healthQuality(health)?.let { quality ->
                 card.addView(Ui.chip(this, pal, quality, pal.accent))
@@ -1544,7 +1780,7 @@ class MainActivity : Activity() {
         val card = Ui.card(this, pal)
         card.gravity = Gravity.CENTER_HORIZONTAL
         card.addView(Ui.text(this, cyc.text, 44f,
-            Logic.accentTextOn(pal.accent, pal.card, pal.text),
+            Ui.accentText(pal, pal.card),
             bold = true, gravity = Gravity.CENTER))
         card.addView(Ui.text(this, "charge cycles", 14f, pal.muted,
             gravity = Gravity.CENTER))
@@ -1626,7 +1862,7 @@ class MainActivity : Activity() {
                 val quality = Logic.healthQuality(health)
                 val badgeRow = Ui.row(this)
                 badgeRow.addView(Ui.text(this, "%.0f%%".format(health),
-                    34f, Logic.accentTextOn(pal.accent, pal.card, pal.text), bold = true))
+                    34f, Ui.accentText(pal, pal.card), bold = true))
                 if (quality != null) {
                     badgeRow.addView(Ui.chip(this, pal, quality, pal.accent).apply {
                         (layoutParams as LinearLayout.LayoutParams).leftMargin = dp(10)
@@ -1734,10 +1970,13 @@ class MainActivity : Activity() {
                 Logic.calibrationGuide(cycSnap.level, cycSnap.charging,
                     calibLast, System.currentTimeMillis()),
                 13f, pal.muted))
-            card.addView(actionButton("Mark calibration done") {
-                Store.put(this, "calibration_last_ms", System.currentTimeMillis())
-                toast("Calibration recorded")
-                show(Screen.HISTORY, keepScroll = true)
+            card.addView(actionButton("Mark calibration done") { btn ->
+                btn.runSave("Calibration recorded",
+                    after = { show(Screen.HISTORY, keepScroll = true) }) {
+                    Store.put(this, "calibration_last_ms",
+                        System.currentTimeMillis())
+                    true
+                }
             })
             card.addView(Ui.spacer(this, 8))
             card.addView(Ui.text(this, "Voltage sag test", 15f, pal.text, bold = true))
@@ -1761,22 +2000,35 @@ class MainActivity : Activity() {
             card.addView(Ui.labelValue(this, pal, "Load voltage",
                 if (loadMv > 0) "$loadMv mV at ${kotlin.math.abs(loadMa)} mA"
                 else "Not recorded"))
-            card.addView(actionButton("Record resting voltage now") {
+            card.addView(actionButton("Record resting voltage now") { btn ->
                 val s = Battery.snapshot(this)
-                if (s.voltageMv > 0 && !s.voltageApprox) {
-                    Store.put(this, "last_sag_rest_mv", s.voltageMv)
-                    toast("Resting voltage recorded: ${s.voltageMv} mV")
-                } else toast("Voltage not reported precisely on this device yet")
-                show(Screen.HISTORY, keepScroll = true)
+                btn.runSave(
+                    "Resting voltage recorded: ${s.voltageMv} mV",
+                    "Voltage not reported precisely on this device yet",
+                    after = { ok ->
+                        if (ok) show(Screen.HISTORY, keepScroll = true)
+                    }) {
+                    if (s.voltageMv > 0 && !s.voltageApprox) {
+                        Store.put(this, "last_sag_rest_mv", s.voltageMv)
+                        true
+                    } else false
+                }
             })
-            card.addView(actionButton("Record load voltage now") {
+            card.addView(actionButton("Record load voltage now") { btn ->
                 val s = Battery.snapshot(this)
-                if (s.voltageMv > 0 && !s.voltageApprox && s.currentMa != null) {
-                    Store.put(this, "last_sag_load_mv", s.voltageMv)
-                    Store.put(this, "last_sag_load_ma", s.currentMa)
-                    toast("Load voltage recorded: ${s.voltageMv} mV")
-                } else toast("Need precise voltage + current; try under load")
-                show(Screen.HISTORY, keepScroll = true)
+                btn.runSave(
+                    "Load voltage recorded: ${s.voltageMv} mV",
+                    "Need precise voltage + current; try under load",
+                    after = { ok ->
+                        if (ok) show(Screen.HISTORY, keepScroll = true)
+                    }) {
+                    if (s.voltageMv > 0 && !s.voltageApprox &&
+                        s.currentMa != null) {
+                        Store.put(this, "last_sag_load_mv", s.voltageMv)
+                        Store.put(this, "last_sag_load_ma", s.currentMa)
+                        true
+                    } else false
+                }
             })
         }
 
@@ -1838,36 +2090,40 @@ class MainActivity : Activity() {
                 setSelection(text.length)
             }
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Design capacity (mAh)")
-            .setMessage("From your phone's spec sheet. Your value overrides " +
+        sheetWithMorph(
+            "Design capacity (mAh)",
+            "From your phone's spec sheet. Your value overrides " +
                 "the device-reported one and is used for health estimates. " +
-                "Clear the field to use the device-reported value again.")
-            .setView(dialogInput(input))
-            .setPositiveButton("Save", null)
-            .setNegativeButton("Cancel", null)
-            .create()
-        dialog.setOnShowListener {
-            Ui.styleDialog(dialog, pal)
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                // Invalid/huge input: error shown, saved value untouched,
-                // dialog stays open. Only empty clears to device value.
-                val v = Logic.parseDesignCapacityInput(input.text.toString())
-                if (v == null) {
-                    input.error = "Enter 500–20000 mAh, or clear for device value"
-                    toast("Enter a value between 500 and 20000 mAh")
-                } else {
+                "Clear the field to use the device-reported value again.",
+            dialogInput(input), "Save design capacity"
+        ) { btn, dialog ->
+            // Invalid/huge input: shake + error pill inside the
+            // sheet, saved value untouched, sheet stays open.
+            // Only empty clears to the device value.
+            val v = Logic.parseDesignCapacityInput(input.text.toString())
+            if (v == null) {
+                input.error = "Enter 500\u201320000 mAh, or clear for device value"
+                btn.shakeError()
+                PillToast.showIn(
+                    dialog.window?.decorView as android.view.ViewGroup,
+                    pal, "Enter a value between 500 and 20000 mAh",
+                    PillKind.ERROR)
+            } else {
+                btn.runSave(
+                    if (v > 0)
+                        "Design capacity saved: $v mAh (entered by you)"
+                    else "Using device-reported design capacity",
+                    after = { ok ->
+                        if (ok) {
+                            dialog.dismiss()
+                            show(screen, keepScroll = true)
+                        }
+                    }) {
                     Store.put(this, "design_capacity", v)
-                    toast(
-                        if (v > 0) "Design capacity saved: $v mAh (entered by you)"
-                        else "Using device-reported design capacity"
-                    )
-                    dialog.dismiss()
-                    show(screen, keepScroll = true)
+                    true
                 }
             }
         }
-        dialog.show()
     }
 
     // ---------- HISTORY TIMELINE ----------
@@ -1907,15 +2163,12 @@ class MainActivity : Activity() {
             card.addView(Ui.spacer(this, 6))
             card.addView(RangeBarView(this, pal, s.startLevel, s.endLevel, green))
             card.setOnClickListener {
-                AlertDialog.Builder(this)
-                    .setTitle("Charging session")
-                    .setMessage(
+                infoSheet("Charging session",
                         "${fmtDateTime(s.start)} to ${fmtDateTime(s.end)}\n" +
                         "${s.startLevel}% to ${s.endLevel}% (+${s.gained}%)\n" +
                         "speed ${"%.1f".format(s.speedPerHour)} %/h • ${"%.0f".format(s.chargeMah)} mAh\n" +
                         "Peak ${"%.1f".format(s.peakWatts)} W • peak ${"%.1f".format(s.peakTempC)}°C\n" +
                         "Score ${Logic.chargeScore(s)}/100 • wear ${"%.3f".format(wear)} cycles")
-                    .setPositiveButton("OK", null).showStyled()
             }
             entries.add(Entry(s.end, card))
         }
@@ -1942,15 +2195,12 @@ class MainActivity : Activity() {
             card.addView(Ui.spacer(this, 6))
             card.addView(RangeBarView(this, pal, d.endLevel, d.startLevel, orange))
             card.setOnClickListener {
-                AlertDialog.Builder(this)
-                    .setTitle("Discharge period")
-                    .setMessage(
+                infoSheet("Discharge period",
                         "${fmtDateTime(d.start)} to ${fmtDateTime(d.end)}\n" +
                         "${d.startLevel}% to ${d.endLevel}% (-${d.dropped}%)\n" +
                         (d.lostMah?.let { "${"%.0f".format(it)} mAh used\n" } ?: "") +
                         "Screen on ${Logic.formatDuration(d.screenOnMs)} " +
                         "(${"%.0f".format(d.screenOnPercent)}% of period)")
-                    .setPositiveButton("OK", null).showStyled()
             }
             entries.add(Entry(d.end, card))
         }
@@ -2235,7 +2485,8 @@ class MainActivity : Activity() {
             head.addView(title)
             head.addView(
                 Ui.text(
-                    this, "Score ${Logic.chargeScore(s)}", 14f, pal.accent, bold = true
+                    this, "Score ${Logic.chargeScore(s)}", 14f,
+                    Ui.accentText(pal, pal.card), bold = true
                 )
             )
             card.addView(head)
@@ -2345,7 +2596,7 @@ class MainActivity : Activity() {
                 try {
                     startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                 } catch (_: Exception) {
-                    toast("Could not open settings on this device")
+                    toast("Could not open settings on this device", PillKind.ERROR)
                 }
             })
             content.addView(card)
@@ -2399,7 +2650,7 @@ class MainActivity : Activity() {
         summary.addView(
             Ui.text(
                 this, Logic.formatDuration(total), 28f,
-                Logic.accentTextOn(pal.accent, pal.card, pal.text), bold = true
+                Ui.accentText(pal, pal.card), bold = true
             )
         )
         summary.addView(
@@ -2414,17 +2665,19 @@ class MainActivity : Activity() {
         card.addView(Ui.spacer(this, 12))
         // First 20 tiles, then one tap shows every remaining app.
         val visible = if (usageShowAll) byPackage else byPackage.take(20)
-        val tileColor = if (pal.glass)
-            Logic.withAlpha(pal.cardAlt, Logic.glassCardAlpha(pal.dark))
-        else pal.cardAlt
         for ((pkg, ms) in visible) {
             val pct = Logic.sharePercent(ms, total)
             val name = appLabel(pkg)
             // MiraHz App-List style tile in MiraVolt colours: rounded,
             // shadow, ripple clipped inside the tile, press-pop feel.
+            // Glass: real backdrop-blur surface like every card.
             val tile = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = Ui.rippleCard(this@MainActivity, tileColor, 20f)
+                background = if (pal.glass) Ui.surface(
+                    this@MainActivity, pal, 20f,
+                    clickable = true, baseColor = pal.cardAlt
+                ) else Ui.rippleCard(
+                    this@MainActivity, pal.cardAlt, 20f)
                 elevation = dp(3).toFloat()
                 setPadding(dp(20), dp(12), dp(20), dp(12))
                 minimumHeight = dp(64)
@@ -2484,7 +2737,7 @@ class MainActivity : Activity() {
             right.addView(
                 Ui.text(
                     this, "$pct%", 11f,
-                    Logic.accentTextOn(pal.accent, pal.cardAlt, pal.text),
+                    Ui.accentText(pal, pal.cardAlt),
                     bold = true, gravity = Gravity.END
                 ).apply { maxLines = 1 }
             )
@@ -2621,26 +2874,33 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Option sheet, MiraHz dr_rate_sheet exact: 40x4 handle, title
-     * 20sp bold padding 20, options scroll padding 20/10 clip off,
-     * rows 56dp radius 20 inner card marginBottom 10 padding 16,
-     * label 16sp, check 20sp accent, Cancel 16sp bold end-aligned.
-     * Dim 0.45 + sheet surface come from Ui.styleDialog.
+     * Option sheet (v0.4.39 save animation, reference video):
+     * sheet slides up, tapping an option moves the accent
+     * border + tick and changes the Save button text
+     * ("Save <option>"), Save pill shrinks to a circle, green
+     * tick only after the real save, sheet closes, pill toast
+     * "<title> saved \u2022 View". Cancel/back saves nothing.
      */
     private fun pick(title: String, options: List<String>, current: Int, onPick: (Int) -> Unit) {
+        if (options.isEmpty()) return
+        var selected = current.coerceIn(0, options.lastIndex)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
+            setPadding(dp(20), dp(4), dp(20), dp(14))
         }
-        box.addView(Ui.text(this, title, 20f, pal.text, bold = true).apply {
-            setPadding(dp(20), 0, dp(20), dp(4))
+        box.addView(Ui.text(this, title, 20f, pal.text, bold = true))
+        box.addView(Ui.text(
+            this, "Choose one, then Save", 13f, pal.muted).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(4); bottomMargin = dp(12)
+            }
         })
         val optionsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(20), dp(10), dp(20), dp(10))
         }
         val scroll = ScrollView(this).apply {
             clipChildren = false
@@ -2651,50 +2911,80 @@ class MainActivity : Activity() {
         }
         box.addView(scroll)
         lateinit var dialog: AlertDialog
+        val saveBtn = MorphSaveButton(
+            this, pal, "Save ${options[selected]}")
+        saveBtn.layoutParams = LinearLayout.LayoutParams(-1, dp(52))
+            .apply { topMargin = dp(6) }
+        val rows = mutableListOf<LinearLayout>()
+        val ticks = mutableListOf<TextView>()
+        fun styleRows() {
+            rows.forEachIndexed { i, row ->
+                val sel = i == selected
+                row.background = Ui.rippleCard(
+                    this, pal.cardAlt, 20f).also {
+                    (it.getDrawable(0) as?
+                        android.graphics.drawable.GradientDrawable)
+                        ?.setStroke(dp(if (sel) 2 else 1),
+                            if (sel) pal.accent else pal.outline)
+                }
+                row.contentDescription = options[i] +
+                    if (sel) ", selected" else ""
+                ticks[i].text = if (sel) "\u2713" else ""
+            }
+            saveBtn.label = "Save ${options[selected]}"
+        }
         options.forEachIndexed { i, option ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(56)
                 setPadding(dp(16), 0, dp(16), 0)
-                background = Ui.rippleCard(this@MainActivity, pal.cardAlt, 20f)
                 layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply {
                     bottomMargin = dp(10)
                 }
                 isClickable = true
-                contentDescription = option +
-                    if (i == current) ", selected" else ""
                 setOnClickListener {
-                    onPick(i)
-                    dialog.dismiss()
-                    show(screen, keepScroll = true)
+                    if (saveBtn.phase != Logic.SaveAnimPhase.IDLE)
+                        return@setOnClickListener
+                    selected = i
+                    styleRows()
                 }
             }
-            row.addView(Ui.text(this, option, 16f, pal.text).apply {
+            row.addView(Ui.text(this, option, 16f, pal.text,
+                bold = i == selected).apply {
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
             })
-            row.addView(Ui.text(
-                this, if (i == current) "\u2713" else "", 20f,
-                Logic.accentTextOn(pal.accent, pal.cardAlt, pal.text),
-                gravity = Gravity.CENTER
+            val tick = Ui.text(
+                this, "", 20f,
+                Ui.accentText(pal, pal.cardAlt),
+                bold = true, gravity = Gravity.CENTER
             ).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(40), -2)
-            })
+            }
+            ticks.add(tick)
+            row.addView(tick)
+            rows.add(row)
             optionsBox.addView(row)
         }
-        box.addView(Ui.text(
-            this, "Cancel", 16f,
-            Logic.accentTextOn(pal.accent, pal.sheet, pal.text),
-            bold = true, gravity = Gravity.END or Gravity.CENTER_VERTICAL
-        ).apply {
-            minimumHeight = dp(48)
-            setPadding(dp(20), dp(10), dp(20), dp(14))
-            isClickable = true
-            background = Ui.rippleCard(
-                this@MainActivity, android.graphics.Color.TRANSPARENT, 20f
-            )
-            setOnClickListener { dialog.dismiss() }
-        })
+        styleRows()
+        saveBtn.onTap = {
+            val chosen = selected
+            saveBtn.runSave(
+                successMsg = "$title saved: ${options[chosen]}",
+                errorMsg = "Could not save $title",
+                after = { ok ->
+                    if (ok) {
+                        dialog.dismiss()
+                        show(screen, keepScroll = true)
+                    }
+                }
+            ) {
+                onPick(chosen)
+                true
+            }
+        }
+        box.addView(saveBtn)
+        box.addView(cancelText { dialog.dismiss() })
         dialog = AlertDialog.Builder(this).setView(box).create()
         dialog.setOnShowListener { Ui.styleDialog(dialog, pal) }
         dialog.show()
@@ -2807,8 +3097,10 @@ class MainActivity : Activity() {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE)
                     as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("MiraVolt colour", text))
-                toast("Copied $text")
-            } catch (_: Exception) { }
+                toast("Copied $text", PillKind.SUCCESS)
+            } catch (_: Exception) {
+                toast("Could not copy", PillKind.ERROR)
+            }
         }
         previewPill.setOnClickListener {
             copyValue(Logic.formatHexColour(wheel.pickedColor()))
@@ -2884,25 +3176,30 @@ class MainActivity : Activity() {
                 topMargin = dp(10)
             }
             addView(input)
-            addView(Ui.text(this@MainActivity, "Copy", 15f, pal.onAccent,
-                bold = true, gravity = Gravity.CENTER).apply {
-                minimumHeight = dp(48)
-                gravity = Gravity.CENTER
-                isClickable = true
-                background = Ui.rippleCard(this@MainActivity, pal.accent, 999f)
-                setPadding(dp(18), 0, dp(18), 0)
-                layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+            val copyBtn = MorphSaveButton(
+                this@MainActivity, pal, "Copy colour")
+            copyBtn.layoutParams =
+                LinearLayout.LayoutParams(-2, dp(52)).apply {
                     leftMargin = dp(8)
                 }
-                setOnClickListener { copyValue(valueText()) }
-            })
+            copyBtn.onTap = {
+                copyBtn.runSave("Colour copied",
+                    "Could not copy colour") {
+                    val cm = getSystemService(
+                        Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText(
+                        "MiraVolt colour", valueText()))
+                    true
+                }
+            }
+            addView(copyBtn)
         }
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             // Root padding 20 sides / 16 top-bottom, sheet radius 28
             // comes from Ui.sheetBg.
-            setPadding(dp(20), dp(16), dp(20), dp(16))
+            setPadding(0, dp(8), 0, dp(4))
             val wheelRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
@@ -2953,20 +3250,26 @@ class MainActivity : Activity() {
             clipToPadding = false
             addView(box)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Custom accent colour")
-            .setView(scroll)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Apply") { _, _ ->
-                val colour = wheel.pickedColor()
+        sheetWithMorph(
+            "Custom accent colour", "", scroll, "Apply colour"
+        ) { btn, dialog ->
+            val colour = wheel.pickedColor()
+            btn.runSave(
+                "Accent colour saved ${Logic.formatHexColour(colour)}",
+                after = { ok ->
+                    if (ok) {
+                        dialog.dismiss()
+                        show(Screen.SETTINGS, keepScroll = true)
+                    }
+                }) {
                 Store.put(this, "accent_custom", colour)
                 Store.put(this, "accent", Theme.accents.size) // 9 = custom
                 // Picking an accent turns Dynamic colours off.
                 Store.put(this, "dynamic_colours", false)
                 Store.addRecentColour(this, colour)
-                show(Screen.SETTINGS, keepScroll = true)
+                true
             }
-            .showStyled()
+        }
     }
 
     private fun buildSettings(content: LinearLayout) {
@@ -2992,12 +3295,13 @@ class MainActivity : Activity() {
         )
         val service = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Ui.rippleCard(
-                this@MainActivity,
-                if (pal.glass) Logic.withAlpha(
-                    serviceBlend, Logic.glassCardAlpha(pal.dark) + 40
-                ) else serviceBlend,
-                24f
+            // Glass: real backdrop-blur surface over the
+            // accent blend; opaque blend otherwise.
+            background = if (pal.glass) Ui.surface(
+                this@MainActivity, pal, 24f,
+                clickable = true, baseColor = serviceBlend
+            ) else Ui.rippleCard(
+                this@MainActivity, serviceBlend, 24f
             )
             elevation = if (pal.dark) dp(2).toFloat() else dp(6).toFloat()
             clipChildren = false
@@ -3050,7 +3354,7 @@ class MainActivity : Activity() {
                 else "Service Off switch, off"
             onToggle = { v ->
                 setService(v)
-                toast(if (v) "Service on" else "Service off")
+                toast(if (v) "Service on" else "Service off", PillKind.SUCCESS)
                 show(Screen.SETTINGS, keepScroll = true)
             }
         }
@@ -3134,6 +3438,10 @@ class MainActivity : Activity() {
                     // Picking an accent turns Dynamic colours off.
                     Store.put(this@MainActivity, "dynamic_colours", false)
                     show(Screen.SETTINGS, keepScroll = true)
+                    toast("Accent colour saved: $name",
+                        PillKind.SUCCESS, "View") {
+                        show(Screen.SETTINGS, keepScroll = true)
+                    }
                 }
             }
             swatchRow.addView(swatch)
@@ -3166,6 +3474,10 @@ class MainActivity : Activity() {
                     Store.put(this@MainActivity, "accent", Theme.accents.size)
                     Store.put(this@MainActivity, "dynamic_colours", false)
                     show(Screen.SETTINGS, keepScroll = true)
+                    toast("Accent colour saved: $qName",
+                        PillKind.SUCCESS, "View") {
+                        show(Screen.SETTINGS, keepScroll = true)
+                    }
                 }
             })
         }
@@ -3203,7 +3515,9 @@ class MainActivity : Activity() {
         content.addView(
             switchRow(
                 "Glass style",
-                "Frosted translucent cards over an accent gradient",
+                "Real backdrop blur on cards, header, dock and " +
+                    "sheets over a slow animated accent " +
+                    "background (trial, default off)",
                 Store.glassOn(this)
             ) { v ->
                 Store.put(this, "glass_style", v)
@@ -3283,7 +3597,7 @@ class MainActivity : Activity() {
             ) { v ->
                 Store.put(this, "monitor_notif", v)
                 Engine.ensureService(this)
-                toast(if (v) "Monitor notification on" else "Monitor notification off")
+                toast(if (v) "Monitor notification on" else "Monitor notification off", PillKind.SUCCESS)
             }
         )
         content.addView(
@@ -3523,27 +3837,37 @@ class MainActivity : Activity() {
         // Battery (v0.3.5).
         content.addView(Ui.groupTitle(this, pal, "Battery"))
         content.addView(choiceRow("Reset battery stats", "") {
-            AlertDialog.Builder(this)
-                .setTitle("Reset battery stats?")
-                .setMessage(
-                    "The current charge/discharge period and any active " +
-                        "charging session restart from now. History and " +
-                        "saved sessions are kept."
-                )
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Reset") { _, _ ->
-                    // Reset re-processes a sample (history IO): IO thread.
-                    val snap = Battery.snapshot(this)
-                    val app = applicationContext
+            sheetWithMorph(
+                "Reset battery stats?",
+                "The current charge/discharge period and any active " +
+                    "charging session restart from now. History and " +
+                    "saved sessions are kept.",
+                null, "Reset stats", destructive = true
+            ) { btn, dialog ->
+                // Reset re-processes a sample (history IO):
+                // tick only after the IO work really finishes.
+                val snap = Battery.snapshot(this)
+                val app = applicationContext
+                btn.runSaveAsync(
+                    "Battery stats reset",
+                    "Could not reset battery stats",
+                    destructive = true,
+                    after = { ok ->
+                        if (ok) {
+                            dialog.dismiss()
+                            show(Screen.SETTINGS, keepScroll = true)
+                        }
+                    }) { done ->
                     Store.runIo {
-                        Engine.resetCurrentSession(
-                            app, snap, System.currentTimeMillis())
+                        try {
+                            Engine.resetCurrentSession(
+                                app, snap, System.currentTimeMillis())
+                            done(true)
+                        } catch (_: Exception) { done(false) }
                     }
                     Engine.ensureService(this)
-                    toast("Battery stats reset")
-                    show(Screen.SETTINGS, keepScroll = true)
                 }
-                .showStyled()
+            }
         })
         val design = Battery.designCapacityMah(this)
         content.addView(choiceRow(
@@ -3569,10 +3893,16 @@ class MainActivity : Activity() {
                 onPick = { ms ->
                     Store.put(this, "battery_replaced_on", ms)
                     show(Screen.SETTINGS, keepScroll = true)
+                    toast("Battery replaced date saved",
+                        PillKind.SUCCESS, "View") {
+                        show(Screen.SETTINGS, keepScroll = true)
+                    }
                 },
                 onClear = {
                     Store.put(this, "battery_replaced_on", 0L)
                     show(Screen.SETTINGS, keepScroll = true)
+                    toast("Battery replaced date cleared",
+                        PillKind.DESTRUCTIVE)
                 }
             )
         })
@@ -3616,25 +3946,18 @@ class MainActivity : Activity() {
         // General (v0.3.5).
         content.addView(Ui.groupTitle(this, pal, "General"))
         content.addView(choiceRow("Select language", "English") {
-            AlertDialog.Builder(this)
-                .setTitle("Select language")
-                .setMessage(
-                    "MiraVolt is in English for now. More languages " +
-                        "will come in a future update."
-                )
-                .setPositiveButton("OK", null)
-                .showStyled()
+            infoSheet("Select language",
+                "MiraVolt is in English for now. More languages " +
+                    "will come in a future update.")
         })
         content.addView(choiceRow("Reconfigure the app", "") {
-            AlertDialog.Builder(this)
-                .setTitle("Reconfigure the app?")
-                .setMessage(
-                    "Run the setup again. Your history, sessions and " +
-                        "settings are kept."
-                )
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Start setup") { _, _ -> show(Screen.SETUP) }
-                .showStyled()
+            confirmSheet(
+                "Reconfigure the app?",
+                "Run the setup again. Your history, sessions and " +
+                    "settings are kept.",
+                "Start setup",
+                after = { show(Screen.SETUP) }
+            ) { true }
         })
         content.addView(
             switchRow(
@@ -3700,13 +4023,15 @@ class MainActivity : Activity() {
                 )
             )
             ShizukuSupport.Status.NOT_GRANTED -> shizuku.addView(
-                actionButton("Grant Shizuku permission") {
-                    ShizukuSupport.requestPermission { granted ->
-                        toast(
-                            if (granted) "Shizuku permission granted"
-                            else "Shizuku permission not granted"
-                        )
-                        show(Screen.SETTINGS, keepScroll = true)
+                actionButton("Grant Shizuku permission") { btn ->
+                    btn.runSaveAsync(
+                        "Shizuku permission granted",
+                        "Shizuku permission not granted",
+                        after = { show(Screen.SETTINGS, keepScroll = true) }
+                    ) { done ->
+                        ShizukuSupport.requestPermission { granted ->
+                            done(granted)
+                        }
                     }
                 }
             )
@@ -3729,7 +4054,7 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:$packageName")))
             } catch (_: Exception) {
-                toast("Could not open system settings")
+                toast("Could not open system settings", PillKind.ERROR)
             }
         }
     }
@@ -3738,7 +4063,7 @@ class MainActivity : Activity() {
         try {
             startActivity(intent)
         } catch (_: Exception) {
-            toast("Could not open system settings")
+            toast("Could not open system settings", PillKind.ERROR)
         }
     }
 
@@ -3754,11 +4079,21 @@ class MainActivity : Activity() {
             13f, pal.muted
         ))
         data.addView(Ui.spacer(this, 8))
-        data.addView(actionButton("Export backup (JSON)") { exportFile(REQ_EXPORT_JSON) })
-        data.addView(actionButton("Import backup (JSON)") { importFile() })
-        data.addView(actionButton("Export history & sessions (CSV)") { exportFile(REQ_EXPORT_CSV) })
-        data.addView(actionButton("Share battery report") { shareReport() })
-        data.addView(actionButton("Export report (PDF)") { exportFile(REQ_EXPORT_PDF) })
+        data.addView(actionButton("Export backup (JSON)") { btn ->
+            exportFile(REQ_EXPORT_JSON, btn)
+        })
+        data.addView(actionButton("Import backup (JSON)") { btn ->
+            importFile(btn)
+        })
+        data.addView(actionButton("Export history & sessions (CSV)") { btn ->
+            exportFile(REQ_EXPORT_CSV, btn)
+        })
+        data.addView(actionButton("Share battery report") { btn ->
+            shareReport(btn)
+        })
+        data.addView(actionButton("Export report (PDF)") { btn ->
+            exportFile(REQ_EXPORT_PDF, btn)
+        })
         data.addView(actionButton("Battery passport") { show(Screen.PASSPORT) })
         content.addView(data)
     }
@@ -3808,7 +4143,13 @@ class MainActivity : Activity() {
             }
         )
         card.addView(Ui.spacer(this, 8))
-        card.addView(actionButton("Done") { settingsCategory = null; show(Screen.SETTINGS) })
+        card.addView(actionButton("Done") { btn ->
+            btn.runSave("Setup saved",
+                after = {
+                    settingsCategory = null
+                    show(Screen.SETTINGS)
+                }) { true }
+        })
         content.addView(card)
     }
 
@@ -4068,7 +4409,7 @@ class MainActivity : Activity() {
         }
         searchRow.addView(Ui.text(
             this, "  $filterLabel  ", 14f,
-            Logic.accentTextOn(pal.accent, pal.cardAlt, pal.text),
+            Ui.accentText(pal, pal.cardAlt),
             bold = true
         ).apply {
             background = Ui.rippleCard(this@MainActivity, pal.cardAlt, 999f)
@@ -4087,40 +4428,49 @@ class MainActivity : Activity() {
         })
         card.addView(searchRow)
         card.addView(Ui.spacer(this, 10))
-        // Toolbar: Refresh / Copy / Share / Delete.
-        fun tool(label: String, action: () -> Unit): TextView =
-            Ui.text(this, label, 14f, pal.text, bold = true,
-                gravity = Gravity.CENTER).apply {
-                background = Ui.rippleCard(this@MainActivity, pal.cardAlt, 999f)
-                setPadding(dp(8), dp(14), dp(8), dp(14))
-                minimumHeight = dp(52)
-                isClickable = true
-                contentDescription = label
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+        // Toolbar: Refresh / Copy / Share / Delete — shared
+        // morph buttons (subtle), Delete red, never green.
+        fun tool(
+            label: String, destructive: Boolean = false,
+            action: (MorphSaveButton) -> Unit
+        ): MorphSaveButton =
+            MorphSaveButton(this, pal, label, destructive,
+                subtle = !destructive).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, dp(52), 1f).apply {
                     leftMargin = dp(4); rightMargin = dp(4)
                 }
-                setOnClickListener { action() }
+                onTap = { action(this) }
             }
         val tools = Ui.row(this)
-        tools.addView(tool("Refresh") {
+        tools.addView(tool("Refresh") { btn ->
             diagLogEntries = null
-            show(Screen.DIAGNOSTICS, keepScroll = true)
+            btn.runSave("Log refreshed",
+                after = {
+                    show(Screen.DIAGNOSTICS, keepScroll = true)
+                }) { true }
         })
-        tools.addView(tool("Copy") {
+        tools.addView(tool("Copy") { btn ->
             val app = applicationContext
-            Store.runIo {
-                val text = DiagLog.read(app).trimEnd('\n')
-                runOnUiThread {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE)
-                        as ClipboardManager
-                    cm.setPrimaryClip(
-                        ClipData.newPlainText("MiraVolt log", text))
-                    toast("Log copied")
+            btn.runSaveAsync("Log copied", "Could not copy log") { done ->
+                Store.runIo {
+                    val text = DiagLog.read(app).trimEnd('\n')
+                    runOnUiThread {
+                        try {
+                            val cm = getSystemService(
+                                Context.CLIPBOARD_SERVICE)
+                                as ClipboardManager
+                            cm.setPrimaryClip(
+                                ClipData.newPlainText("MiraVolt log", text))
+                            done(true)
+                        } catch (_: Exception) { done(false) }
+                    }
                 }
             }
         })
-        tools.addView(tool("Share") {
+        tools.addView(tool("Share") { btn ->
             val app = applicationContext
+            if (!btn.beginWorking()) return@tool
             Store.runIo {
                 val text = DiagLog.read(app).trimEnd('\n')
                 runOnUiThread {
@@ -4130,34 +4480,46 @@ class MainActivity : Activity() {
                             putExtra(Intent.EXTRA_SUBJECT, "MiraVolt log")
                             putExtra(Intent.EXTRA_TEXT, text)
                         }
-                        startActivity(
-                            Intent.createChooser(intent, "Share MiraVolt log"))
+                        pendingReturnButton = btn
+                        pendingReturnMsg = "Log ready to share"
+                        skipResumeRebuild = true
+                        startActivity(Intent.createChooser(
+                            intent, "Share MiraVolt log"))
                     } catch (_: Exception) {
-                        toast("No app available to share the log")
+                        pendingReturnButton = null
+                        pendingReturnMsg = null
+                        skipResumeRebuild = false
+                        btn.finish(false) {
+                            toast("No app available to share the log",
+                                PillKind.ERROR)
+                        }
                     }
                 }
             }
         })
-        tools.addView(tool("Delete") {
-            AlertDialog.Builder(this)
-                .setTitle("Delete event log?")
-                .setMessage(
-                    "All diagnostic log entries will be deleted. " +
-                        "This cannot be undone.")
-                .setPositiveButton("Delete log") { _, _ ->
-                    val app = applicationContext
-                    Store.runIo {
-                        DiagLog.clear(app)
-                        runOnUiThread {
+        tools.addView(tool("Delete", destructive = true) {
+            sheetWithMorph(
+                "Delete event log?",
+                "All diagnostic log entries will be deleted. " +
+                    "This cannot be undone.",
+                null, "Delete log", destructive = true
+            ) { btn, dialog ->
+                val app = applicationContext
+                btn.runSaveAsync(
+                    "Log deleted", "Could not delete log",
+                    destructive = true,
+                    after = { ok ->
+                        if (ok) {
+                            dialog.dismiss()
                             diagLogEntries = null
-                            toast("Log deleted")
                             if (screen == Screen.DIAGNOSTICS)
-                                show(Screen.DIAGNOSTICS, keepScroll = true)
+                                show(Screen.DIAGNOSTICS,
+                                    keepScroll = true)
                         }
-                    }
+                    }) { done ->
+                    Store.runIo { done(DiagLog.clearVerified(app)) }
                 }
-                .setNegativeButton("Cancel", null)
-                .showStyled()
+            }
         })
         card.addView(tools)
         card.addView(Ui.spacer(this, 10))
@@ -4175,7 +4537,7 @@ class MainActivity : Activity() {
             val levelColor = when (e.level) {
                 "E" -> pal.danger
                 "W" -> pal.warn
-                else -> Logic.accentTextOn(pal.accent, pal.cardAlt, pal.text)
+                else -> Ui.accentText(pal, pal.cardAlt)
             }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -4225,6 +4587,13 @@ class MainActivity : Activity() {
                 row.setPadding(dp(16), dp(12), dp(16), dp(12))
                 row.background = Ui.rippleCard(
                     this, if (checked) pal.cardAlt else pal.card, 18f)
+                    .also {
+                        (it.getDrawable(0) as?
+                            android.graphics.drawable.GradientDrawable)
+                            ?.setStroke(dp(if (checked) 2 else 1),
+                                if (checked) pal.accent
+                                else pal.outline)
+                    }
                 row.isClickable = true
                 row.contentDescription =
                     "$label, ${if (checked) "shown" else "hidden"}"
@@ -4233,7 +4602,7 @@ class MainActivity : Activity() {
                 }
                 row.addView(Ui.text(
                     this, if (checked) "✓" else "", 16f,
-                    Logic.accentTextOn(pal.accent, pal.cardAlt, pal.text),
+                    Ui.accentText(pal, pal.cardAlt),
                     bold = true, gravity = Gravity.CENTER
                 ).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(32), -2)
@@ -4278,28 +4647,38 @@ class MainActivity : Activity() {
                     draft = mutableSetOf("I", "W", "E"); rebuild()
                 }
             })
-            btns.addView(Ui.text(
-                this, "Apply", 15f,
-                if (draft.isEmpty()) pal.muted else pal.onAccent,
-                bold = true, gravity = Gravity.CENTER
+            val applyBtn = MorphSaveButton(
+                this, pal, "Apply filter",
+                subtle = draft.isEmpty()
             ).apply {
-                background = Ui.rippleCard(
-                    this@MainActivity,
-                    if (draft.isEmpty()) pal.cardAlt else pal.accent, 999f)
-                setPadding(dp(8), dp(14), dp(8), dp(14))
-                minimumHeight = dp(52)
-                isClickable = draft.isNotEmpty()
-                layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
-                    leftMargin = dp(5)
-                }
-                setOnClickListener {
-                    if (draft.isNotEmpty()) {
-                        diagLogLevels = draft.toSet()
-                        dialog.dismiss()
-                        show(Screen.DIAGNOSTICS, keepScroll = true)
+                layoutParams = LinearLayout.LayoutParams(
+                    0, dp(52), 1f).apply { leftMargin = dp(5) }
+            }
+            applyBtn.onTap = {
+                    val btn = applyBtn
+                    if (draft.isEmpty()) {
+                        btn.shakeError()
+                        PillToast.showIn(
+                            dialog.window?.decorView
+                                as android.view.ViewGroup,
+                            pal,
+                            "Tick at least one level, or tap Clear to show all.",
+                            PillKind.ERROR)
+                    } else {
+                        btn.runSave("Log filter saved",
+                            after = { ok ->
+                                if (ok) {
+                                    dialog.dismiss()
+                                    show(Screen.DIAGNOSTICS,
+                                        keepScroll = true)
+                                }
+                            }) {
+                            diagLogLevels = draft.toSet()
+                            true
+                        }
                     }
-                }
-            })
+            }
+            btns.addView(applyBtn)
             rowsBox.addView(btns)
         }
         rebuild()
@@ -4359,7 +4738,7 @@ class MainActivity : Activity() {
                             Uri.parse("package:$packageName")
                         ))
                     } catch (_: Exception) {
-                        toast("Could not open battery settings")
+                        toast("Could not open battery settings", PillKind.ERROR)
                     }
                 }
             })
@@ -4432,7 +4811,7 @@ class MainActivity : Activity() {
         )
         content.addView(raw)
 
-        content.addView(actionButton("Copy diagnostics") {
+        content.addView(actionButton("Copy diagnostics") { btn ->
             val text = buildString {
                 appendLine("MiraVolt diagnostics")
                 appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
@@ -4452,9 +4831,14 @@ class MainActivity : Activity() {
                     appendLine("$label: $value")
                 }
             }
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("MiraVolt diagnostics", text))
-            toast("Diagnostics copied")
+            btn.runSave("Diagnostics copied",
+                "Could not copy diagnostics") {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE)
+                    as ClipboardManager
+                cm.setPrimaryClip(
+                    ClipData.newPlainText("MiraVolt diagnostics", text))
+                true
+            }
         })
     }
 
@@ -4770,16 +5154,11 @@ class MainActivity : Activity() {
         card.addView(HeatmapView(this, pal, days, offset, todayDay) { day ->
             val dateLabel = SimpleDateFormat("EEE, d MMM yyyy", Locale.US)
                 .format(Date(monthStart + (day.dayOfMonth - 1) * 86400000L))
-            AlertDialog.Builder(this)
-                .setTitle(dateLabel)
-                .setMessage(
-                    if (!day.hasData) "No samples recorded this day."
-                    else "Used ${day.usedPercent}% • Charged ${day.chargedPercent}%\n" +
-                        "Screen time ${Logic.formatDuration(day.screenOnMs)} " +
-                        "(from recorded samples, est.)"
-                )
-                .setPositiveButton("OK", null)
-                .showStyled()
+            infoSheet(dateLabel,
+                if (!day.hasData) "No samples recorded this day."
+                else "Used ${day.usedPercent}% • Charged ${day.chargedPercent}%\n" +
+                    "Screen time ${Logic.formatDuration(day.screenOnMs)} " +
+                    "(from recorded samples, est.)")
         })
         card.addView(Ui.spacer(this, 6))
         card.addView(Ui.text(this,
@@ -4838,7 +5217,7 @@ class MainActivity : Activity() {
                 14f, pal.muted))
             return card
         }
-        val colorA = Logic.accentTextOn(pal.accent, pal.card, pal.text)
+        val colorA = Ui.accentText(pal, pal.card)
         val colorB = pal.warn
         card.addView(ChargerCompareView(this, pal, curveA, curveB, colorA, colorB))
         // Legend: colour dot + name + avg speed (never colour alone).
@@ -4938,7 +5317,7 @@ class MainActivity : Activity() {
             13f, pal.muted, gravity = Gravity.CENTER, mono = true))
         card.addView(Ui.spacer(this, 12))
         card.addView(Ui.text(this, Logic.passportGrade(healthPct), 64f,
-            Logic.accentTextOn(pal.accent, pal.card, pal.text),
+            Ui.accentText(pal, pal.card),
             bold = true, gravity = Gravity.CENTER))
         card.addView(Ui.text(this, "GRADE", 11f, pal.muted,
             bold = true, gravity = Gravity.CENTER, mono = true).apply {
@@ -4991,23 +5370,40 @@ class MainActivity : Activity() {
             12f, pal.muted, gravity = Gravity.CENTER))
         content.addView(card)
 
-        content.addView(actionButton("Share passport") {
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "MiraVolt Battery Passport")
-                putExtra(Intent.EXTRA_TEXT, passport)
+        content.addView(actionButton("Share passport") { btn ->
+            if (!btn.beginWorking()) return@actionButton
+            try {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT,
+                        "MiraVolt Battery Passport")
+                    putExtra(Intent.EXTRA_TEXT, passport)
+                }
+                pendingReturnButton = btn
+                pendingReturnMsg = "Passport ready to share"
+                skipResumeRebuild = true
+                startActivity(Intent.createChooser(
+                    intent, "Share battery passport"))
+            } catch (_: Exception) {
+                pendingReturnButton = null; pendingReturnMsg = null
+                skipResumeRebuild = false
+                btn.finish(false) {
+                    toast("No app available to share the passport",
+                        PillKind.ERROR)
+                }
             }
-            startActivity(Intent.createChooser(intent, "Share battery passport"))
         })
-        content.addView(actionButton("Export passport (PDF)") {
-            exportFile(REQ_EXPORT_PDF)
+        content.addView(actionButton("Export passport (PDF)") { btn ->
+            exportFile(REQ_EXPORT_PDF, btn)
         })
-        content.addView(actionButton("Copy passport") {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE)
-                as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText(
-                "MiraVolt Battery Passport", passport))
-            toast("Passport copied")
+        content.addView(actionButton("Copy passport") { btn ->
+            btn.runSave("Passport copied", "Could not copy passport") {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE)
+                    as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText(
+                    "MiraVolt Battery Passport", passport))
+                true
+            }
         })
     }
 
@@ -5032,6 +5428,11 @@ class MainActivity : Activity() {
                     Store.put(this, "wake_hour", h)
                     Store.put(this, "wake_minute", m)
                     show(Screen.SMART, keepScroll = true)
+                    toast("Wake-up time saved: " +
+                        Logic.formatWakeTime(h, m),
+                        PillKind.SUCCESS, "View") {
+                        show(Screen.SMART, keepScroll = true)
+                    }
                 }
             }
         )
@@ -5066,7 +5467,7 @@ class MainActivity : Activity() {
                     Ui.text(
                         this,
                         stats.rating?.let { "$it/100 ${stats.ratingLabel}" } ?: stats.ratingLabel,
-                        14f, pal.accent, bold = true
+                        14f, Ui.accentText(pal, pal.card), bold = true
                     )
                 )
                 card.addView(head)
@@ -5097,7 +5498,8 @@ class MainActivity : Activity() {
                     )
                 }
                 if (stats.flag.isNotEmpty()) {
-                    card.addView(Ui.text(this, stats.flag, 14f, pal.accent, bold = true))
+                    card.addView(Ui.text(this, stats.flag, 14f,
+                    Ui.accentText(pal, pal.card), bold = true))
                 }
                 card.addView(Ui.spacer(this, 6))
                 card.addView(actionButton("Rename ${charger.name}") {
@@ -5234,19 +5636,30 @@ class MainActivity : Activity() {
         val p = Store.prefs(this)
         val testStart = p.getLong("hz_test_active_start", 0)
         if (testStart == 0L) {
-            hzCard.addView(actionButton("Start test at current rate") {
-                if (snap.charging) {
-                    toast("Unplug first — test measures drain, not charging")
-                } else if (currentHz == null) {
-                    toast("Refresh rate not reported on this device")
-                } else {
-                    p.edit()
-                        .putLong("hz_test_active_start", System.currentTimeMillis())
-                        .putInt("hz_test_active_level", snap.level)
-                        .putInt("hz_test_active_hz", SmartLogic.hzBucket(currentHz))
-                        .apply()
-                    toast("Test started at ${SmartLogic.hzBucket(currentHz)} Hz — use phone normally")
-                    show(Screen.SMART, keepScroll = true)
+            hzCard.addView(actionButton("Start test at current rate") { btn ->
+                btn.runSave(
+                    "Test started at ${currentHz?.let {
+                        SmartLogic.hzBucket(it) } ?: 0} Hz — use phone normally",
+                    when {
+                        snap.charging ->
+                            "Unplug first — test measures drain, not charging"
+                        else ->
+                            "Refresh rate not reported on this device"
+                    },
+                    after = { ok ->
+                        if (ok) show(Screen.SMART, keepScroll = true)
+                    }) {
+                    if (snap.charging || currentHz == null) false
+                    else {
+                        p.edit()
+                            .putLong("hz_test_active_start",
+                                System.currentTimeMillis())
+                            .putInt("hz_test_active_level", snap.level)
+                            .putInt("hz_test_active_hz",
+                                SmartLogic.hzBucket(currentHz))
+                            .apply()
+                        true
+                    }
                 }
             })
         } else {
@@ -5261,29 +5674,39 @@ class MainActivity : Activity() {
                 )
             )
             hzCard.addView(Ui.spacer(this, 8))
-            hzCard.addView(actionButton("Stop test & save") {
+            hzCard.addView(actionButton("Stop test & save") { btn ->
                 val segment = SmartLogic.HzSegment(
                     start = testStart, end = System.currentTimeMillis(),
                     startLevel = p.getInt("hz_test_active_level", snap.level),
                     endLevel = snap.level,
                     refreshHz = p.getInt("hz_test_active_hz", 60)
                 )
-                p.edit().remove("hz_test_active_start")
-                    .remove("hz_test_active_level").remove("hz_test_active_hz").apply()
-                if (segment.perHour == null) {
-                    toast("Too short or no drop yet — segment not saved. Try 30+ min.")
-                } else {
-                    val all = Store.loadHzSegments(this)
-                    all.add(segment)
-                    Store.saveHzSegments(this, all)
-                    toast("Saved: ${segment.refreshHz} Hz at ${"%.1f".format(segment.perHour)}%/h")
+                btn.runSave(
+                    "Saved: ${segment.refreshHz} Hz at " +
+                        "${"%.1f".format(segment.perHour ?: 0.0)}%/h",
+                    "Too short or no drop yet — segment not saved. Try 30+ min.",
+                    after = { show(Screen.SMART, keepScroll = true) }) {
+                    p.edit().remove("hz_test_active_start")
+                        .remove("hz_test_active_level")
+                        .remove("hz_test_active_hz").apply()
+                    if (segment.perHour == null) false
+                    else {
+                        val all = Store.loadHzSegments(this)
+                        all.add(segment)
+                        Store.saveHzSegments(this, all)
+                        true
+                    }
                 }
-                show(Screen.SMART, keepScroll = true)
             })
-            hzCard.addView(actionButton("Cancel test") {
-                p.edit().remove("hz_test_active_start")
-                    .remove("hz_test_active_level").remove("hz_test_active_hz").apply()
-                show(Screen.SMART, keepScroll = true)
+            hzCard.addView(actionButton("Cancel test",
+                destructive = true) { btn ->
+                btn.runSave("Test cancelled", destructive = true,
+                    after = { show(Screen.SMART, keepScroll = true) }) {
+                    p.edit().remove("hz_test_active_start")
+                        .remove("hz_test_active_level")
+                        .remove("hz_test_active_hz").apply()
+                    true
+                }
             })
         }
         hzCard.addView(
@@ -5322,19 +5745,31 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(14), dp(16), dp(14))
             setSelection(text.length)
         }
-        AlertDialog.Builder(this)
-            .setTitle("Name this charger")
-            .setView(dialogInput(input))
-            .setPositiveButton("Save") { _, _ ->
-                val name = input.text.toString().trim()
-                if (name.isNotEmpty()) {
-                    Store.upsertCharger(this, charger.copy(name = name.take(40)))
-                    toast("Charger named $name")
-                    show(Screen.SMART, keepScroll = true)
+        sheetWithMorph(
+            "Name this charger", "", dialogInput(input),
+            "Save charger name"
+        ) { btn, dialog ->
+            val name = input.text.toString().trim()
+            if (name.isEmpty()) {
+                input.error = "Enter a name"
+                btn.shakeError()
+                PillToast.showIn(
+                    dialog.window?.decorView as android.view.ViewGroup,
+                    pal, "Enter a charger name", PillKind.ERROR)
+            } else {
+                btn.runSave("Charger named $name",
+                    after = { ok ->
+                        if (ok) {
+                            dialog.dismiss()
+                            show(Screen.SMART, keepScroll = true)
+                        }
+                    }) {
+                    Store.upsertCharger(
+                        this, charger.copy(name = name.take(40)))
+                    true
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .showStyled()
+        }
     }
 
     private fun currentRefreshHz(): Float? = try {
@@ -5361,7 +5796,7 @@ class MainActivity : Activity() {
                 try {
                     startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                 } catch (_: Exception) {
-                    toast("Could not open settings on this device")
+                    toast("Could not open settings on this device", PillKind.ERROR)
                 }
             })
             content.addView(card)
@@ -5484,7 +5919,8 @@ class MainActivity : Activity() {
         )
         val canvas = page.canvas
         val titlePaint = android.graphics.Paint().apply {
-            textSize = 26f; color = pal.accent
+            textSize = 26f; color = Logic.accentTextOn(
+                pal.accent, 0xFFFFFFFF.toInt(), 0xFF1B1B1B.toInt())
             typeface = Fonts.body(this@MainActivity, true)
         }
         val bodyPaint = android.graphics.Paint().apply {
@@ -5531,7 +5967,11 @@ class MainActivity : Activity() {
     }
 
     // ---------- SAF export/import ----------
-    private fun exportFile(request: Int) {
+    // Save animation (v0.4.39): the button morphs to a working
+    // circle, the system picker opens, cancel returns it to
+    // idle with no tick and no "saved" claim, and the tick/X
+    // shows only after the real file write/restore result.
+    private fun exportFile(request: Int, btn: MorphSaveButton? = null) {
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = when (request) {
@@ -5548,82 +5988,155 @@ class MainActivity : Activity() {
                 }
             )
         }
-        try {
-            startActivityForResult(intent, request)
-        } catch (_: Exception) {
-            toast("No file picker available on this device")
-        }
+        launchSaf(intent, request, btn)
     }
 
-    private fun importFile() {
+    private fun importFile(btn: MorphSaveButton? = null) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
         }
+        launchSaf(intent, REQ_IMPORT, btn)
+    }
+
+    private fun launchSaf(
+        intent: Intent, request: Int, btn: MorphSaveButton?
+    ) {
+        if (btn != null && !btn.beginWorking()) return
+        pendingSafButton = btn
+        pendingSafRequest = request
         try {
-            startActivityForResult(intent, REQ_IMPORT)
+            startActivityForResult(intent, request)
         } catch (_: Exception) {
-            toast("No file picker available on this device")
+            pendingSafButton = null; pendingSafRequest = 0
+            if (btn != null) btn.finish(false) {
+                toast("No file picker available on this device",
+                    PillKind.ERROR)
+            } else toast("No file picker available on this device",
+                PillKind.ERROR)
+        }
+    }
+
+    /** SAF/share result landing: morph tick/X on the kept
+     *  button, or pill toast alone after rotation. */
+    private fun safDone(ok: Boolean, msg: String, after: () -> Unit) {
+        val btn = pendingSafButton
+        pendingSafButton = null; pendingSafRequest = 0
+        runOnUiThread {
+            if (isFinishing) return@runOnUiThread
+            if (btn != null) {
+                btn.finish(ok) {
+                    if (isFinishing) return@finish
+                    after()
+                    toast(msg,
+                        if (ok) PillKind.SUCCESS else PillKind.ERROR,
+                        if (ok) "View" else null) {
+                        show(screen, keepScroll = true)
+                    }
+                }
+            } else {
+                after()
+                toast(msg,
+                    if (ok) PillKind.SUCCESS else PillKind.ERROR,
+                    if (ok) "View" else null) {
+                    show(screen, keepScroll = true)
+                }
+            }
         }
     }
 
     @Deprecated("SAF result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != RESULT_OK) return
-        val uri: Uri = data?.data ?: return
-        // File IO + history JSON on the IO thread (v0.3.7); toast and
-        // screen rebuild hop back to the main thread.
+        if (requestCode !in intArrayOf(
+                REQ_EXPORT_JSON, REQ_EXPORT_CSV, REQ_IMPORT,
+                REQ_EXPORT_PDF)) return
+        // Keep the morph button on screen through onResume so
+        // its tick/X is seen; finish callbacks rebuild after.
+        skipResumeRebuild = true
+        val uri: Uri? = data?.data
+        if (resultCode != RESULT_OK || uri == null) {
+            // Picker cancelled: back to idle, no tick, no claim.
+            val btn = pendingSafButton
+            pendingSafButton = null; pendingSafRequest = 0
+            btn?.resetToIdle()
+            toast("Cancelled — nothing was saved", PillKind.INFO)
+            show(screen, keepScroll = true)
+            return
+        }
+        // File IO + history JSON on the IO thread (v0.3.7);
+        // pill toast and screen rebuild hop back to main.
         val resolver = contentResolver
         val app = applicationContext
         Store.runIo {
             try {
                 when (requestCode) {
                     REQ_EXPORT_JSON -> {
-                        // Null stream = nothing written; never toast
-                        // success for a file that does not exist.
+                        // Null stream = nothing written; never
+                        // claim success for a missing file.
                         val out = resolver.openOutputStream(uri)
-                            ?: throw java.io.IOException("could not open file")
-                        out.use { it.write(Store.exportBackup(app).toByteArray()) }
-                        runOnUiThread { toast("Backup exported") }
+                            ?: throw java.io.IOException(
+                                "could not open file")
+                        out.use {
+                            it.write(Store.exportBackup(app)
+                                .toByteArray())
+                        }
+                        safDone(true, "Backup exported") {
+                            show(screen, keepScroll = true)
+                        }
                     }
                     REQ_EXPORT_CSV -> {
                         val out = resolver.openOutputStream(uri)
-                            ?: throw java.io.IOException("could not open file")
-                        out.use { it.write(Store.exportCsv(app).toByteArray()) }
-                        runOnUiThread { toast("CSV exported") }
+                            ?: throw java.io.IOException(
+                                "could not open file")
+                        out.use {
+                            it.write(Store.exportCsv(app).toByteArray())
+                        }
+                        safDone(true, "CSV exported") {
+                            show(screen, keepScroll = true)
+                        }
                     }
                     REQ_EXPORT_PDF -> {
                         val out = resolver.openOutputStream(uri)
-                            ?: throw java.io.IOException("could not open file")
+                            ?: throw java.io.IOException(
+                                "could not open file")
                         out.use { writeReportPdf(it) }
-                        runOnUiThread { toast("PDF report exported") }
+                        safDone(true, "PDF report exported") {
+                            show(screen, keepScroll = true)
+                        }
                     }
                     REQ_IMPORT -> {
-                        // Bounded read (v0.4.11): a huge picked file
-                        // must not OOM the import. Real backups are
-                        // a few MB; 16M chars is generous headroom.
+                        // Bounded read (v0.4.11): a huge picked
+                        // file must not OOM the import. Real
+                        // backups are a few MB; 16M chars is
+                        // generous headroom.
                         val text = resolver.openInputStream(uri)
                             ?.bufferedReader()?.use {
                                 Logic.readBoundedText(it, 16_000_000)
                             }
                         val error = if (text == null)
-                            "Backup file is too large — nothing was restored"
+                            "Backup file is too large — " +
+                                "nothing was restored"
                         else Store.importBackup(app, text)
-                        runOnUiThread {
-                            if (error == null) {
-                                // Restored Service ON/OFF applies immediately.
-                                setService(Store.monitoring(this@MainActivity))
-                                toast("Backup restored")
+                        if (error == null) {
+                            safDone(true, "Backup restored") {
+                                // Restored Service ON/OFF applies
+                                // immediately.
+                                setService(Store.monitoring(
+                                    this@MainActivity))
                                 show(Screen.SETTINGS)
-                            } else {
-                                toast(error)
+                            }
+                        } else {
+                            safDone(false, error) {
+                                show(screen, keepScroll = true)
                             }
                         }
                     }
                 }
             } catch (e: Exception) {
-                runOnUiThread { toast("File error: ${e.message}") }
+                safDone(false, "File error: ${e.message}") {
+                    show(screen, keepScroll = true)
+                }
             }
         }
     }

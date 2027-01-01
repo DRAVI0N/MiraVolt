@@ -289,7 +289,7 @@ class V0438Test {
             File("app/build.gradle"), File("build.gradle")
         ).firstOrNull { it.isFile } ?: fail("build.gradle missing")
         val text = (gradle as File).readText()
-        assertTrue(text.contains("versionCode 50"))
-        assertTrue(text.contains("versionName \"0.4.38\""))
+        assertTrue(text.contains("versionCode 52"))
+        assertTrue(text.contains("versionName \"0.4.40\""))
     }
 }

@@ -566,11 +566,7 @@ class DockGlowView(
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Logic.dockSelectedColor(
-            pal.accent,
-            Logic.accentTextOn(pal.accent, pal.dock, pal.text),
-            pal.dark
-        )
+        color = Ui.dockDash(pal)
     }
 
     init {
